@@ -786,6 +786,22 @@ fn implicit_path_separators_forward_slashes_and_doublestar_globs() {
         par,
         vec!["README.md", "foo.md", "myfoo.md", "notes.txt", "sub"]
     );
+
+    // 7. Repeated **/ segments and leading **/ partial-filename rejection.
+    assert_eq!(
+        names(&index, &format!("{prefix}/CAD/inspect/**/**/foo.md")),
+        vec!["foo.md", "foo.md"]
+    );
+    assert_eq!(names(&index, "**/foo.md"), vec!["foo.md", "foo.md"]);
+
+    // 8. Quoted path term, regex untouched, and highlight_ranges skips implicit path terms.
+    let quoted_q = Query::parse(&format!("\"{prefix}/CAD/inspect\"")).unwrap();
+    assert!(quoted_q.terms[0].path);
+    assert!(ferrow_query::highlight_ranges(&quoted_q, b"inspect").is_empty());
+
+    let regex_q = Query::parse("regex:a/b").unwrap();
+    assert!(!regex_q.terms[0].path);
+    assert_eq!(regex_q.terms[0].text, "a/b");
 }
 
 #[test]

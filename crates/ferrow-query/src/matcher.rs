@@ -375,6 +375,16 @@ impl Prepared {
         }
     }
     fn text_match(&self, hay: &[u8], cancel: &CancelToken) -> bool {
+        let mut scratch = Vec::new();
+        self.text_match_with_buf(hay, &mut scratch, cancel)
+    }
+
+    fn text_match_with_buf(
+        &self,
+        hay: &[u8],
+        glob_buf: &mut Vec<bool>,
+        cancel: &CancelToken,
+    ) -> bool {
         match &self.term.pattern {
             Pattern::Literal => self.finder.find(hay).is_some(),
             Pattern::Wildcard => {
@@ -401,7 +411,7 @@ impl Prepared {
                     if !hay.ends_with(suffix_check) {
                         return false;
                     }
-                    return glob_path(&self.needle, hay, sep, cancel);
+                    return glob_path(&self.needle, hay, sep, glob_buf, cancel);
                 }
                 if !hay.ends_with(suffix) {
                     return false;
@@ -456,6 +466,7 @@ pub(crate) struct Scratch {
     chain: Vec<u32>,
     ready: Option<u32>,
     dir_cache: Option<Box<[DirCacheSlot; DIR_CACHE_SIZE]>>,
+    glob_buf: Vec<bool>,
 }
 
 #[inline]
@@ -1161,7 +1172,7 @@ impl GeneralMatcher {
                 } else {
                     index.folded_name(id)
                 };
-                p.text_match(hay, cancel)
+                p.text_match_with_buf(hay, &mut s.glob_buf, cancel)
             }
         }
     }
@@ -1227,18 +1238,22 @@ fn has_doublestar_dir(pattern: &[u8], sep: u8) -> bool {
 /// zero-or-more directory segments (e.g. `E:\CAD\inspect\**\*.md` matching
 /// both `E:\CAD\inspect\README.md` and `E:\CAD\inspect\a\b\README.md`, while
 /// `E:\CAD\inspect\**\foo.md` does not match `E:\CAD\inspect\myfoo.md`).
-fn glob_path(pattern: &[u8], hay: &[u8], sep: u8, cancel: &CancelToken) -> bool {
+fn glob_path(
+    pattern: &[u8],
+    hay: &[u8],
+    sep: u8,
+    buf: &mut Vec<bool>,
+    cancel: &CancelToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
     let m = pattern.len() + 1;
-    // 5-slot ring buffer accommodates UTF-8 `?` widths 1..=4 without colliding
-    // with the current row (`(h + w) % 5 != h % 5` for all `1 <= w <= 4`).
-    let mut rows = [
-        vec![false; m],
-        vec![false; m],
-        vec![false; m],
-        vec![false; m],
-        vec![false; m],
-    ];
-    rows[0][0] = true;
+    // Flat 5-slot ring buffer accommodates UTF-8 `?` widths 1..=4 without
+    // colliding with the current row (`(h + w) % 5 != h % 5` for `1 <= w <= 4`).
+    buf.clear();
+    buf.resize(5 * m, false);
+    buf[0] = true;
 
     let close = |states: &mut [bool]| {
         for i in 0..pattern.len() {
@@ -1259,13 +1274,13 @@ fn glob_path(pattern: &[u8], hay: &[u8], sep: u8, cancel: &CancelToken) -> bool 
         if h.is_multiple_of(256) && cancel.is_cancelled() {
             return false;
         }
-        let cur = h % 5;
-        close(&mut rows[cur]);
-        let next1 = (h + 1) % 5;
+        let cur_off = (h % 5) * m;
+        close(&mut buf[cur_off..cur_off + m]);
+        let next1_off = ((h + 1) % 5) * m;
         let byte = hay[h];
         let mut char_w: Option<Option<usize>> = None;
         for i in 0..pattern.len() {
-            if !rows[cur][i] {
+            if !buf[cur_off + i] {
                 continue;
             }
             match pattern[i] {
@@ -1274,27 +1289,27 @@ fn glob_path(pattern: &[u8], hay: &[u8], sep: u8, cancel: &CancelToken) -> bool 
                     // (`i + 3`) or 1+-dir (`i + 1`); only the second `*` loops
                     // so 1+-dir paths must still match the trailing separator.
                     if !is_doublestar_dir_at(pattern, i, sep) {
-                        rows[next1][i] = true;
+                        buf[next1_off + i] = true;
                     }
                 }
                 b'?' => {
                     let w = *char_w.get_or_insert_with(|| width(&hay[h..]));
                     if let Some(w) = w {
-                        rows[(h + w) % 5][i + 1] = true;
+                        buf[((h + w) % 5) * m + i + 1] = true;
                     }
                 }
                 b if b == byte => {
-                    rows[next1][i + 1] = true;
+                    buf[next1_off + i + 1] = true;
                 }
                 _ => {}
             }
         }
-        rows[cur].fill(false);
+        buf[cur_off..cur_off + m].fill(false);
     }
 
-    let last = hay.len() % 5;
-    close(&mut rows[last]);
-    rows[last][pattern.len()]
+    let last_off = (hay.len() % 5) * m;
+    close(&mut buf[last_off..last_off + m]);
+    buf[last_off + pattern.len()]
 }
 
 /// Positive matching name ranges for visible rows. Path/filter/NOT terms
