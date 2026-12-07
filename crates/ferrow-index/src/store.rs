@@ -153,6 +153,15 @@ impl<T: Plain> Col<T> {
         !matches!(self.backing, Backing::Owned(_))
     }
 
+    /// Return the underlying read-only file map when backed by a saved index
+    /// file (as opposed to heap memory or a temporary scratch map).
+    pub(crate) fn mapped_mmap(&self) -> Option<Arc<Mmap>> {
+        match &self.backing {
+            Backing::Mapped(any) => Arc::downcast::<Mmap>(any.clone()).ok(),
+            Backing::Owned(_) => None,
+        }
+    }
+
     /// The vector of an owned column, for the builder that fills it; the
     /// column reads the vector again when the guard is dropped.
     ///

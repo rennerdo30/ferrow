@@ -389,9 +389,15 @@ impl Index {
     /// payload pages for whole-file checksum/validation. Returns an error on
     /// older versions, truncation, trailing bytes, or misaligned sections so
     /// callers can fall back to [`Index::load`]. Pair with background
-    /// [`Index::verify_file`].
+    /// [`Index::verify_mapped`].
     pub fn load_trusted(path: &std::path::Path) -> Result<Index, LoadError> {
         persist::load_trusted(path)
+    }
+
+    /// Run full checksum, structural and metadata validation on the exact
+    /// mapped file backing this index (no-op for heap indexes).
+    pub fn verify_mapped(&self) -> Result<(), LoadError> {
+        persist::verify_mapped(self)
     }
 
     /// Check a saved index without decoding it: header, length and the
@@ -1578,9 +1584,18 @@ mod tests {
         assert_eq!(trusted.len(), idx.len());
         assert_eq!(trusted.sorted(), idx.sorted());
         assert_matches(&trusted, &specs, ColumnSet::ALL);
+        trusted.verify_mapped().unwrap();
         drop(trusted);
 
         let raw = std::fs::read(&path).unwrap();
+        // Empty (0-byte) file returns Truncated like Index::load
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, []).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&empty),
+            Err(LoadError::Truncated)
+        ));
+
         // Truncated
         let trunc = dir.join("trunc.bin");
         std::fs::write(&trunc, &raw[..raw.len() - 1]).unwrap();
@@ -1608,6 +1623,47 @@ mod tests {
             Index::load_trusted(&magic),
             Err(LoadError::WrongMagic)
         ));
+
+        // Corrupt metadata overflow count (k > n)
+        let n = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let arena_len = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+        let pad = (4 - ((arena_len * 2) % 4)) % 4;
+        let meta_start = 32 + n * 12 + arena_len * 2 + pad + n * 4;
+        let mut bad_k = raw.clone();
+        bad_k[meta_start..meta_start + 4].copy_from_slice(&((n as u32) + 1).to_le_bytes());
+        let bad_k_path = dir.join("bad_k.bin");
+        std::fs::write(&bad_k_path, &bad_k).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&bad_k_path),
+            Err(LoadError::Corrupt(_))
+        ));
+
+        // Nonzero v4 padding (build an index whose 2*arena_len is not 4-byte aligned)
+        let pb = IndexBuilder::new();
+        pb.add_root(b"a", flags::DIR);
+        let p_idx = pb.freeze();
+        let pad_path = dir.join("pad.bin");
+        p_idx.save(&pad_path).unwrap();
+        let mut bad_pad = std::fs::read(&pad_path).unwrap();
+        let pad_off = 32 + 12 + 2;
+        bad_pad[pad_off] = 1;
+        std::fs::write(&pad_path, &bad_pad).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&pad_path),
+            Err(LoadError::Corrupt(_))
+        ));
+
+        // Bitflip in payload is caught by verify_mapped
+        let mut flipped = raw.clone();
+        flipped[32] ^= 1;
+        let flip_path = dir.join("flipped.bin");
+        std::fs::write(&flip_path, &flipped).unwrap();
+        let corrupt = Index::load_trusted(&flip_path).unwrap();
+        assert!(matches!(
+            corrupt.verify_mapped(),
+            Err(LoadError::ChecksumMismatch)
+        ));
+        drop(corrupt);
 
         // Older version (< 4) rejected so caller falls back to Index::load
         let mut v3 = raw;

@@ -1202,9 +1202,12 @@ fn from_bytes_with(
 /// Fast-path map of an ACL-protected v4 index file previously written and
 /// checksummed by Ferrow itself. Validates header magic, version >= 4, exact
 /// file length, section offsets/alignment and zero padding without faulting
-/// payload pages off disk; callers should still verify the checksum in the
-/// background with [`verify_file`].
+/// payload pages off disk; callers should still verify the mapped bytes in the
+/// background with [`verify_mapped`].
 pub(crate) fn load_trusted(path: &Path) -> Result<Index, LoadError> {
+    if std::fs::metadata(path).map_err(LoadError::Io)?.len() == 0 {
+        return Err(LoadError::Truncated);
+    }
     let map = crate::store::map_file(path).map_err(LoadError::Io)?;
     let header = parse_header(&map)?;
     if header.version < 4 {
@@ -1227,6 +1230,15 @@ pub(crate) fn load_trusted(path: &Path) -> Result<Index, LoadError> {
     index.file_checksum = Some(header.checksum);
     index.use_scratch_beside(path);
     Ok(index)
+}
+
+/// Run full checksum, structural, derived-data and metadata verification over
+/// the exact mapped file backing `index` (zero path-replacement TOCTOU).
+pub(crate) fn verify_mapped(index: &Index) -> Result<(), LoadError> {
+    let Some(map) = index.parent.mapped_mmap() else {
+        return Ok(());
+    };
+    from_bytes_with(&map, Some(&map), Check::Full, &mut LoadTimings::default()).map(|_| ())
 }
 
 /// Decode (or, with `map`, point at) every section of `data`, whose length
