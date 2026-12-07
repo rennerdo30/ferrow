@@ -815,7 +815,11 @@ impl<W: Fn()> Worker<W> {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let first_is_all = rows.len() < REMOTE_PAGE;
+        let payload_bytes: usize = rows.iter().map(|r| r.path.len() + 41).sum();
+        // Only treat `< REMOTE_PAGE` rows as complete when the response did
+        // not approach the IPC frame byte cap (which can truncate a page early).
+        let first_is_all =
+            rows.len() < REMOTE_PAGE && payload_bytes < ferrow_ipc::MAX_FRAME_BYTES / 2;
         let first_len = rows.len();
         let mut query = RemoteQuery {
             generation,

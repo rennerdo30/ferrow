@@ -219,7 +219,9 @@ impl SnapshotStore {
         {
             let _ = sender.try_send(());
         }
-        retire(old.snapshot.clone());
+        let old_snapshot = old.snapshot.clone();
+        drop(old);
+        retire(old_snapshot);
     }
 
     /// Scan and swap in the result.
@@ -621,6 +623,7 @@ fn cached_snapshot_search(
     if let Some(entry) = store.cache.lookup_exact(
         snapshot_id,
         text,
+        query,
         options.sort,
         options.descending,
         options.limit,
@@ -698,17 +701,19 @@ fn cached_snapshot_search(
         let complete = search_options
             .limit
             .is_none_or(|fetch_limit| tagged.len() < fetch_limit);
-        store.cache.insert(
-            snapshot_id,
-            cache::CacheEntry {
-                text: text.to_owned(),
-                query: query.clone(),
-                sort: options.sort,
-                descending: options.descending,
-                complete,
-                hits: tagged.clone(),
-            },
-        );
+        if complete || !tagged.is_empty() {
+            store.cache.insert(
+                snapshot_id,
+                cache::CacheEntry {
+                    text: text.to_owned(),
+                    query: query.clone(),
+                    sort: options.sort,
+                    descending: options.descending,
+                    complete,
+                    hits: tagged.clone(),
+                },
+            );
+        }
     }
     (tagged, result)
 }
@@ -721,7 +726,7 @@ fn cached_snapshot_count(
     query: &Query,
     cancel: &CancelToken,
 ) -> (usize, bool) {
-    if let Some(n) = store.cache.lookup_complete_count(snapshot_id, text) {
+    if let Some(n) = store.cache.lookup_complete_count(snapshot_id, text, query) {
         return (n, false);
     }
     if let Some(parent) = store.cache.lookup_refinement_any_sort(snapshot_id, query) {
@@ -734,21 +739,7 @@ fn cached_snapshot_count(
             None,
             cancel,
         );
-        let n = narrowed.len();
-        if !cancelled {
-            store.cache.insert(
-                snapshot_id,
-                cache::CacheEntry {
-                    text: text.to_owned(),
-                    query: query.clone(),
-                    sort: parent.sort,
-                    descending: parent.descending,
-                    complete: true,
-                    hits: Arc::new(narrowed),
-                },
-            );
-        }
-        return (n, cancelled);
+        return (narrowed.len(), cancelled);
     }
     snapshot_count(snapshot, query, cancel)
 }

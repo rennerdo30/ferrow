@@ -55,20 +55,27 @@ impl QueryCache {
         }
     }
 
-    /// Drop every cached entry and bind the cache to `snapshot_id`.
+    /// Drop every cached entry and bind the cache to `snapshot_id` if it is
+    /// strictly newer than the currently active snapshot.
     pub fn reset(&self, snapshot_id: u64) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if snapshot_id <= s.snapshot_id {
+            return;
+        }
         s.snapshot_id = snapshot_id;
         s.total_hits = 0;
         s.entries.clear();
     }
 
-    /// Look up an exact `(text, sort, descending)` match that covers at least
-    /// `min_len` rows (or is complete when `min_len` is `None`).
+    /// Look up an exact `(text, query, sort, descending)` match that covers at
+    /// least `min_len` rows (or is complete when `min_len` is `None`).
+    /// Comparing the parsed `Query` prevents stale hits when relative date
+    /// filters (e.g. `dm:today`, `dm:last5minutes`) advance across clock ticks.
     pub fn lookup_exact(
         &self,
         snapshot_id: u64,
         text: &str,
+        query: &Query,
         sort: SortKey,
         descending: bool,
         min_len: Option<usize>,
@@ -79,6 +86,7 @@ impl QueryCache {
         }
         let pos = s.entries.iter().position(|e| {
             e.text == text
+                && e.query == *query
                 && e.sort == sort
                 && e.descending == descending
                 && (e.complete || min_len.is_some_and(|need| e.hits.len() >= need))
@@ -89,9 +97,14 @@ impl QueryCache {
         Some(out)
     }
 
-    /// Look up the exact hit count for `text` from any complete cached entry
-    /// (regardless of sort order).
-    pub fn lookup_complete_count(&self, snapshot_id: u64, text: &str) -> Option<usize> {
+    /// Look up the exact hit count for `(text, query)` from any complete cached
+    /// entry (regardless of sort order).
+    pub fn lookup_complete_count(
+        &self,
+        snapshot_id: u64,
+        text: &str,
+        query: &Query,
+    ) -> Option<usize> {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.snapshot_id != snapshot_id {
             return None;
@@ -99,7 +112,7 @@ impl QueryCache {
         s.entries
             .iter()
             .rev()
-            .find(|e| e.complete && e.text == text)
+            .find(|e| e.complete && e.text == text && e.query == *query)
             .map(|e| e.hits.len())
     }
 
@@ -157,14 +170,17 @@ impl QueryCache {
         if s.snapshot_id != snapshot_id {
             return;
         }
-        // Replace an existing entry for the same key, unless it is already
-        // strictly better (complete or a longer prefix).
+        // Replace an existing entry for the same key, unless it has the exact
+        // same resolved `Query` and is already strictly better (complete or a
+        // longer prefix). A changed relative-date window always replaces stale data.
         if let Some(pos) = s.entries.iter().position(|e| {
             e.text == entry.text && e.sort == entry.sort && e.descending == entry.descending
         }) {
             let existing = &s.entries[pos];
-            let existing_better = (existing.complete && !entry.complete)
-                || (existing.complete == entry.complete && existing.hits.len() > entry.hits.len());
+            let existing_better = existing.query == entry.query
+                && ((existing.complete && !entry.complete)
+                    || (existing.complete == entry.complete
+                        && existing.hits.len() > entry.hits.len()));
             if existing_better {
                 let keep = s.entries.remove(pos).expect("valid position");
                 s.entries.push_back(keep);
@@ -237,12 +253,26 @@ mod tests {
         // Oldest (`q0`) was evicted; newest (`q4`) stays.
         assert!(
             cache
-                .lookup_exact(1, "q0", SortKey::Name, false, None)
+                .lookup_exact(
+                    1,
+                    "q0",
+                    &Query::parse("q0").unwrap(),
+                    SortKey::Name,
+                    false,
+                    None
+                )
                 .is_none()
         );
         assert!(
             cache
-                .lookup_exact(1, "q4", SortKey::Name, false, None)
+                .lookup_exact(
+                    1,
+                    "q4",
+                    &Query::parse("q4").unwrap(),
+                    SortKey::Name,
+                    false,
+                    None
+                )
                 .is_some()
         );
     }
@@ -250,15 +280,20 @@ mod tests {
     #[test]
     fn reset_invalidates_stale_inserts_and_lookups() {
         let cache = QueryCache::new(1);
+        let foo_q = Query::parse("foo").unwrap();
         cache.insert(1, entry("foo", SortKey::Name, true, 10));
-        assert_eq!(cache.lookup_complete_count(1, "foo"), Some(10));
+        assert_eq!(cache.lookup_complete_count(1, "foo", &foo_q), Some(10));
 
         cache.reset(2);
         assert_eq!(cache.stats(), (0, 0));
-        assert_eq!(cache.lookup_complete_count(1, "foo"), None);
+        assert_eq!(cache.lookup_complete_count(1, "foo", &foo_q), None);
         // Stale in-flight insert from snapshot 1 is discarded.
         cache.insert(1, entry("bar", SortKey::Name, true, 10));
         assert_eq!(cache.stats(), (0, 0));
+        // Out-of-order older reset cannot regress the active snapshot id.
+        cache.insert(2, entry("bar", SortKey::Name, true, 5));
+        cache.reset(1);
+        assert_eq!(cache.stats(), (1, 5));
     }
 
     #[test]
