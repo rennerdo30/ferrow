@@ -2,6 +2,25 @@
 
 Release notes for each version. The release workflow copies a version's section into its GitHub release.
 
+## 0.1.0-beta.24
+
+- **Sort by Folder, and much faster sorting by Size and Date.**
+  - Clicking the **Folder** column header now sorts results by folder path (ascending or descending), including live changes as files are added, renamed or moved.
+  - Sorting by **Size**, **Date modified**, **Date created** or **Date accessed** now uses a parallel radix sort into a temporary file instead of a single-threaded comparison sort, cutting the first-time wait dramatically without adding private memory.
+  - **Fixed:** in service mode, "Preparing sort…" could stay stuck until you typed or scrolled even after the service finished building the sort order. The window now updates as soon as the sort is ready.
+- **Much faster searches on large indexes.**
+  - A background block trigram index (stored in a temporary file, adding no extra private RAM) lets rare and specific searches skip almost the entire index instead of scanning every name. Measured on the 5 million-entry CI fixture: a zero-hit query dropped from 33.9 ms to 0.019 ms in-process (~1,800x faster) and from 33.8 ms to 0.116 ms over IPC (~290x faster); multi-word counts (`report 2024`, `!tmp log`) are ~9–10x faster.
+  - Counting matches scans the contiguous name arena directly, `path:` searches cache directory paths per folder, and `parent:` resolves its folder via binary search.
+- **Snappier typing, scrolling and first results.**
+  - The service keeps a small bounded result cache (up to 8 recent queries, capped at 250,000 hits per entry and 1,000,000 total) so virtual-list scrolling is O(1) and adding characters or filters narrows the previous result set instead of rescanning the full index.
+  - The window paints the first page of results before waiting for the total match count (and skips the separate count request when the first page already has every result).
+- **Faster service startup and index builds.**
+  - When starting from its own administrator-protected index file, the service mounts the saved index immediately and verifies its checksums in a background thread (automatically evicting and rebuilding if corruption is found). Other index loads run checksum and column checks in parallel.
+  - Freezing an index after a scan or merge uses a faster prefix-keyed parallel bucket sort with file-backed scratch space.
+- **Path and glob queries work directly.**
+  - Typing a query that contains a path separator (such as `E:/CAD/inspect/**/*.md` or `src/main.rs`) now automatically searches full paths, accepts forward slashes `/` on Windows (including in `parent:`), and matches `**/` across zero or more subdirectories without matching partial file names.
+- **Not yet measured on a real 19–27 million file PC:** all changes passed the 5 million-entry CI benchmark and Windows memory gates, unit/integration suites on Windows/Linux/macOS, and the installer lifecycle test.
+
 ## 0.1.0-beta.23
 
 - **The app no longer stays frozen when the graphics driver hangs.** On a PC with an AMD graphics card the app froze for good: its window showed "Not responding", and clicking the tray icon or starting Ferrow again did nothing. The graphics driver never came back from showing a frame, most likely while waiting for the screen's next refresh (vsync).
