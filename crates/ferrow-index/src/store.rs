@@ -38,6 +38,8 @@ unsafe impl Plain for u16 {}
 unsafe impl Plain for u32 {}
 // SAFETY: as above.
 unsafe impl Plain for u64 {}
+// SAFETY: fixed array of `u64` (size 16, align 8, no padding, any bit pattern valid).
+unsafe impl Plain for [u64; 2] {}
 
 /// The bytes of a slice of plain values (little-endian on every supported
 /// target), for writing a column to a file without a per-value encode.
@@ -149,6 +151,15 @@ impl<T: Plain> Col<T> {
     /// Whether the elements are read from a map.
     pub fn is_mapped(&self) -> bool {
         !matches!(self.backing, Backing::Owned(_))
+    }
+
+    /// Return the underlying read-only file map when backed by a saved index
+    /// file (as opposed to heap memory or a temporary scratch map).
+    pub(crate) fn mapped_mmap(&self) -> Option<Arc<Mmap>> {
+        match &self.backing {
+            Backing::Mapped(any) => Arc::downcast::<Mmap>(any.clone()).ok(),
+            Backing::Owned(_) => None,
+        }
     }
 
     /// The vector of an owned column, for the builder that fills it; the

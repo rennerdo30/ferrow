@@ -17,6 +17,7 @@ mod metadata;
 pub mod osname;
 pub mod persist;
 pub mod store;
+mod trigram;
 pub use build::{DEFAULT_SPILL_BUDGET, FileFreezeError, FileFreezeTimings, FileTarget};
 pub use metadata::{
     ColumnSet, EntryMetadata, MetadataOrder, SortKey, SortStatus, SortTicket, metadata_timestamp,
@@ -24,6 +25,10 @@ pub use metadata::{
 };
 use metadata::{FolderOrder, MetadataColumns, ShardMeta};
 use store::Col;
+use trigram::TrigramSlot;
+pub use trigram::{
+    TRIGRAM_BLOCK, TRIGRAM_BUCKETS, TRIGRAM_MIN_ENTRIES, TrigramIndex, trigram_bucket,
+};
 
 pub use persist::{LoadError, LoadTimings, MetadataLoad, SaveError, VERIFY_BUFFER, Verified};
 
@@ -84,6 +89,7 @@ pub fn fold_name(name: &[u8], out: &mut Vec<u8>) {
 #[derive(Debug)]
 pub struct Index {
     metadata: MetadataColumns,
+    trigrams: Arc<TrigramSlot>,
     folder_order: Arc<FolderOrder>,
     parent: Arc<Col<u32>>,
     name_off: Col<u32>,
@@ -98,6 +104,7 @@ pub struct Index {
 
 impl Drop for Index {
     fn drop(&mut self) {
+        self.trigrams.retire();
         self.folder_order.retire();
     }
 }
@@ -243,6 +250,66 @@ impl Index {
         &self.folded_arena[off..off + self.name_len[i] as usize]
     }
 
+    /// Raw packed name-offset column (entry `id` starts at `name_offsets()[id]`).
+    #[inline]
+    pub fn name_offsets(&self) -> &[u32] {
+        &self.name_off
+    }
+
+    /// Raw packed name-length column (entry `id` has length `name_lengths()[id]`).
+    #[inline]
+    pub fn name_lengths(&self) -> &[u16] {
+        &self.name_len
+    }
+
+    /// Contiguous case-folded name arena (all names packed in id order).
+    #[inline]
+    pub fn folded_arena(&self) -> &[u8] {
+        &self.folded_arena
+    }
+
+    /// Contiguous raw name arena (all names packed in id order).
+    #[inline]
+    pub fn raw_arena(&self) -> &[u8] {
+        &self.arena
+    }
+
+    /// Return the block-level trigram index if already built.
+    #[inline]
+    pub fn trigrams_if_ready(&self) -> Option<&TrigramIndex> {
+        self.trigrams.get_if_ready()
+    }
+
+    /// Return the block-level trigram index, building it on demand if not yet
+    /// built and not cancelled. Never blocks if another thread is building it.
+    pub fn trigrams_or_build(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<&TrigramIndex> {
+        self.trigrams
+            .get_or_build(&self.name_off, &self.name_len, &self.folded_arena, cancel)
+    }
+
+    /// Cancel any in-flight background trigram warmup for this index.
+    pub fn retire_trigrams(&self) {
+        self.trigrams.retire();
+    }
+
+    /// Warm the block-level trigram index on a background thread so early
+    /// selective queries hit the ready trigram index immediately.
+    pub fn warm_trigrams_background(self: &Arc<Self>) {
+        if self.len() < TRIGRAM_MIN_ENTRIES || !self.trigrams.is_unbuilt_and_active() {
+            return;
+        }
+        let idx = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("ferrow-trigrams".into())
+            .spawn(move || {
+                idx.trigrams
+                    .build_background(&idx.name_off, &idx.name_len, &idx.folded_arena);
+            });
+    }
+
     /// Entry ids in name-sort order (folded name, then raw name, then id).
     pub fn sorted(&self) -> &[u32] {
         &self.sorted
@@ -289,6 +356,7 @@ impl Index {
             + self.arena.heap_bytes()
             + self.folded_arena.heap_bytes()
             + self.sorted.heap_bytes()
+            + self.trigrams.heap_bytes()
             + self.folder_order.heap_bytes()
             + self.metadata.heap_bytes()
             + std::mem::size_of::<Vec<u32>>()
@@ -305,6 +373,7 @@ impl Index {
             + self.arena.mapped_bytes()
             + self.folded_arena.mapped_bytes()
             + self.sorted.mapped_bytes()
+            + self.trigrams.mapped_bytes()
             + self.folder_order.mapped_bytes()
             + self.metadata.mapped_bytes()
     }
@@ -320,6 +389,7 @@ impl Index {
     pub(crate) fn use_scratch_beside(&self, path: &std::path::Path) {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             self.metadata.set_scratch_dir(dir);
+            self.trigrams.set_scratch_dir(dir);
             self.folder_order.set_scratch_dir(dir);
         }
     }
@@ -344,6 +414,7 @@ impl Index {
             ("name_arena".into(), self.arena.heap_bytes()),
             ("folded_arena".into(), self.folded_arena.heap_bytes()),
             ("name_order".into(), self.sorted.heap_bytes()),
+            ("trigrams".into(), self.trigrams.heap_bytes()),
             ("folder_order".into(), self.folder_order.heap_bytes()),
         ];
         let mut columns = Vec::new();
@@ -385,6 +456,21 @@ impl Index {
         persist::load(path)
     }
 
+    /// Map a trusted, ACL-protected version 4 index file without faulting
+    /// payload pages for whole-file checksum/validation. Returns an error on
+    /// older versions, truncation, trailing bytes, or misaligned sections so
+    /// callers can fall back to [`Index::load`]. Pair with background
+    /// [`Index::verify_mapped`].
+    pub fn load_trusted(path: &std::path::Path) -> Result<Index, LoadError> {
+        persist::load_trusted(path)
+    }
+
+    /// Run full checksum, structural and metadata validation on the exact
+    /// mapped file backing this index (no-op for heap indexes).
+    pub fn verify_mapped(&self) -> Result<(), LoadError> {
+        persist::verify_mapped(self)
+    }
+
     /// Check a saved index without decoding it: header, length and the
     /// whole-file checksum over bounded reads (memory use is
     /// [`VERIFY_BUFFER`], not the index). See [`persist::Verified`].
@@ -415,6 +501,7 @@ impl Index {
     pub(crate) fn from_columns(c: OwnedColumns) -> Index {
         Index {
             metadata: MetadataColumns::default(),
+            trigrams: Arc::new(TrigramSlot::default()),
             folder_order: Arc::new(FolderOrder::default()),
             parent: Arc::new(c.parent),
             name_off: c.name_off,
@@ -729,6 +816,7 @@ impl IndexBuilder {
         let metadata_sort = std::time::Duration::ZERO;
         let index = Index {
             metadata,
+            trigrams: Arc::new(TrigramSlot::default()),
             folder_order: Arc::new(FolderOrder::default()),
             parent: Arc::new(parent.into()),
             name_off: name_off.into(),
@@ -790,10 +878,21 @@ pub(crate) fn sort_names(
     arena: &[u8],
     folded: &[u8],
 ) {
-    sorted
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(i, slot)| *slot = i as u32);
+    sort_names_in_dir(sorted, name_off, name_len, arena, folded, None);
+}
+
+/// Like [`sort_names`], placing the temporary prefix-key buffer in a mapped
+/// scratch file inside `dir` when given so bounded file-backed builds stay
+/// within private-memory limits (ADR 0007).
+pub(crate) fn sort_names_in_dir(
+    sorted: &mut [u32],
+    name_off: &[u32],
+    name_len: &[u16],
+    arena: &[u8],
+    folded: &[u8],
+    dir: Option<&std::path::Path>,
+) {
+    let n = sorted.len();
     let folded_of = |id: u32| -> &[u8] {
         let i = id as usize;
         let off = name_off[i] as usize;
@@ -804,12 +903,154 @@ pub(crate) fn sort_names(
         let off = name_off[i] as usize;
         &arena[off..off + name_len[i] as usize]
     };
-    sorted.par_sort_unstable_by(|&a, &b| {
-        folded_of(a)
-            .cmp(folded_of(b))
-            .then_with(|| raw_of(a).cmp(raw_of(b)))
-            .then_with(|| a.cmp(&b))
+    let fallback = |sorted: &mut [u32]| {
+        sorted
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| *slot = i as u32);
+        sorted.par_sort_unstable_by(|&a, &b| {
+            folded_of(a)
+                .cmp(folded_of(b))
+                .then_with(|| raw_of(a).cmp(raw_of(b)))
+                .then_with(|| a.cmp(&b))
+        });
+    };
+    if n < 4_096 {
+        fallback(sorted);
+        return;
+    }
+
+    // Allocate the 16-byte/entry prefix-key buffer: file-backed when `dir` is
+    // provided (falling back to in-place sort if the disk is full, never heap).
+    let mut keys_buf = match dir {
+        Some(d) => match crate::store::Scratch::<[u64; 2]>::try_zeroed(n, d) {
+            Ok(buf) => buf,
+            Err(_) => {
+                fallback(sorted);
+                return;
+            }
+        },
+        None => crate::store::Scratch::<[u64; 2]>::zeroed(n, None),
+    };
+
+    // Pack the first 12 bytes of each folded name (big-endian, zero-padded)
+    // alongside `id`: `[k0: bytes 0..8, (k1: bytes 8..12) << 32 | id]`.
+    // 0-padding preserves lexicographic order (monotonic even with NULs; equal
+    // prefixes fall through to full folded/raw/id comparison).
+    #[inline]
+    fn pack_key(id: u32, name: &[u8]) -> [u64; 2] {
+        let mut b = [0u8; 12];
+        let take = name.len().min(12);
+        b[..take].copy_from_slice(&name[..take]);
+        let k0 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let k1 = u32::from_be_bytes([b[8], b[9], b[10], b[11]]);
+        [k0, (u64::from(k1).wrapping_shl(32)) | u64::from(id)]
+    }
+
+    // 1-pass parallel 256-bucket MSD scatter by first folded byte.
+    let workers = rayon::current_num_threads().max(1);
+    let chunk = n.div_ceil(workers).max(1_024);
+    let worker_hists: Vec<[usize; 256]> = (0..n.div_ceil(chunk))
+        .into_par_iter()
+        .map(|w| {
+            let start = w * chunk;
+            let end = (start + chunk).min(n);
+            let mut h = [0usize; 256];
+            for i in start..end {
+                let len = name_len[i] as usize;
+                let b0 = if len == 0 {
+                    0
+                } else {
+                    folded[name_off[i] as usize] as usize
+                };
+                h[b0] += 1;
+            }
+            h
+        })
+        .collect();
+    let num_chunks = worker_hists.len();
+    let mut bucket_starts = [0usize; 257];
+    let mut worker_offs = vec![[0usize; 256]; num_chunks];
+    let mut cursor = 0usize;
+    for b in 0..256 {
+        bucket_starts[b] = cursor;
+        for w in 0..num_chunks {
+            worker_offs[w][b] = cursor;
+            cursor += worker_hists[w][b];
+        }
+    }
+    bucket_starts[256] = cursor;
+    debug_assert_eq!(cursor, n);
+
+    #[derive(Clone, Copy)]
+    struct KeyPtr(*mut [u64; 2]);
+    // SAFETY: each worker writes strictly into its disjoint `[worker_offs[w][b]..]`
+    // slice per bucket `b`.
+    unsafe impl Send for KeyPtr {}
+    // SAFETY: as above.
+    unsafe impl Sync for KeyPtr {}
+    impl KeyPtr {
+        #[inline]
+        unsafe fn write(self, idx: usize, val: [u64; 2]) {
+            unsafe { self.0.add(idx).write(val) };
+        }
+    }
+
+    let kptr = KeyPtr(keys_buf.as_mut_slice().as_mut_ptr());
+    worker_offs
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(w, mut offs)| {
+            let start = w * chunk;
+            let end = (start + chunk).min(n);
+            for i in start..end {
+                let off = name_off[i] as usize;
+                let len = name_len[i] as usize;
+                let name = &folded[off..off + len];
+                let b0 = if len == 0 { 0 } else { name[0] as usize };
+                let dst = offs[b0];
+                offs[b0] = dst + 1;
+                // SAFETY: `dst` is strictly within worker `w`'s disjoint range for bucket `b0`.
+                unsafe { kptr.write(dst, pack_key(i as u32, name)) };
+            }
+        });
+
+    // Sort each bucket in parallel using the 12-byte inline prefix before
+    // ever touching `name_off` / `folded` / `arena`.
+    let cmp_key = |a: &[u64; 2], b: &[u64; 2]| -> std::cmp::Ordering {
+        let ord = a[0]
+            .cmp(&b[0])
+            .then_with(|| (a[1] >> 32).cmp(&(b[1] >> 32)));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        let ida = a[1] as u32;
+        let idb = b[1] as u32;
+        folded_of(ida)
+            .cmp(folded_of(idb))
+            .then_with(|| raw_of(ida).cmp(raw_of(idb)))
+            .then_with(|| ida.cmp(&idb))
+    };
+
+    let mut rest = keys_buf.as_mut_slice();
+    let mut slices: Vec<&mut [[u64; 2]]> = Vec::with_capacity(256);
+    for b in 0..256 {
+        let len = bucket_starts[b + 1] - bucket_starts[b];
+        let (head, tail) = rest.split_at_mut(len);
+        rest = tail;
+        if head.len() > 1 {
+            slices.push(head);
+        }
+    }
+    slices.into_par_iter().for_each(|bucket| {
+        bucket.par_sort_unstable_by(cmp_key);
     });
+
+    let keys: &[[u64; 2]] = &keys_buf;
+    sorted
+        .par_iter_mut()
+        .zip(keys.par_iter())
+        .for_each(|(dst, key)| *dst = key[1] as u32);
 }
 
 #[cfg(test)]
@@ -1355,5 +1596,158 @@ mod tests {
         let after = idx.heap_parts();
         assert!(order(&after) >= idx.len() * 3, "a ready order is counted");
         assert_eq!(total(&after), idx.heap_bytes());
+    }
+
+    #[test]
+    fn sort_names_msd_prefix_matches_reference_above_threshold() {
+        let mut specs = awkward_specs(6_000);
+        // Add tricky edge cases: empty name, NUL-prefixed, and long shared >12-byte prefixes.
+        for extra in [
+            b"".as_slice(),
+            b"\0".as_slice(),
+            b"\0a".as_slice(),
+            b"aaaaaaaaaaaa".as_slice(),
+            b"aaaaaaaaaaaa1".as_slice(),
+            b"AAAAAAAAAAAA1".as_slice(),
+            b"aaaaaaaaaaaa0".as_slice(),
+            b"same_prefix_12345_b.txt".as_slice(),
+            b"same_prefix_12345_a.txt".as_slice(),
+            b"Same_Prefix_12345_a.txt".as_slice(),
+        ] {
+            specs.push(Spec {
+                parent: 0,
+                name: extra.to_vec(),
+                flags: 0,
+                meta: EntryMetadata::default(),
+            });
+        }
+        let idx = build(&specs, ColumnSet::NONE, None);
+        let dir = std::env::temp_dir().join(format!("ferrow-sort-msd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("index.bin");
+        let b = IndexBuilder::new();
+        for s in &specs {
+            b.add(s.parent, &s.name, s.flags);
+        }
+        let file_idx = b.freeze_to_file(&file).unwrap();
+        let mut expected: Vec<u32> = (0..idx.len() as u32).collect();
+        expected.sort_unstable_by(|&a, &b| {
+            idx.folded_name(a)
+                .cmp(idx.folded_name(b))
+                .then_with(|| idx.name(a).cmp(idx.name(b)))
+                .then_with(|| a.cmp(&b))
+        });
+        assert_eq!(idx.sorted(), expected.as_slice());
+        assert_eq!(file_idx.sorted(), expected.as_slice());
+        drop(file_idx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_trusted_round_trips_and_rejects_invalid_files() {
+        let specs = awkward_specs(500);
+        let idx = build(&specs, ColumnSet::ALL, None);
+        let dir = std::env::temp_dir().join(format!("ferrow-trusted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.bin");
+        idx.save(&path).unwrap();
+
+        let trusted = Index::load_trusted(&path).unwrap();
+        assert!(trusted.is_mapped());
+        assert_eq!(trusted.len(), idx.len());
+        assert_eq!(trusted.sorted(), idx.sorted());
+        assert_matches(&trusted, &specs, ColumnSet::ALL);
+        trusted.verify_mapped().unwrap();
+        drop(trusted);
+
+        let raw = std::fs::read(&path).unwrap();
+        // Empty (0-byte) file returns Truncated like Index::load
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, []).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&empty),
+            Err(LoadError::Truncated)
+        ));
+
+        // Truncated
+        let trunc = dir.join("trunc.bin");
+        std::fs::write(&trunc, &raw[..raw.len() - 1]).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&trunc),
+            Err(LoadError::Truncated)
+        ));
+
+        // Trailing bytes
+        let mut extra = raw.clone();
+        extra.push(0);
+        let trail = dir.join("trail.bin");
+        std::fs::write(&trail, &extra).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&trail),
+            Err(LoadError::Corrupt(_))
+        ));
+
+        // Wrong magic
+        let mut bad_magic = raw.clone();
+        bad_magic[0] ^= 0xff;
+        let magic = dir.join("magic.bin");
+        std::fs::write(&magic, &bad_magic).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&magic),
+            Err(LoadError::WrongMagic)
+        ));
+
+        // Corrupt metadata overflow count (k > n)
+        let n = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let arena_len = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+        let pad = (4 - ((arena_len * 2) % 4)) % 4;
+        let meta_start = 32 + n * 12 + arena_len * 2 + pad + n * 4;
+        let mut bad_k = raw.clone();
+        bad_k[meta_start..meta_start + 4].copy_from_slice(&((n as u32) + 1).to_le_bytes());
+        let bad_k_path = dir.join("bad_k.bin");
+        std::fs::write(&bad_k_path, &bad_k).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&bad_k_path),
+            Err(LoadError::Corrupt(_))
+        ));
+
+        // Nonzero v4 padding (build an index whose 2*arena_len is not 4-byte aligned)
+        let pb = IndexBuilder::new();
+        pb.add_root(b"a", flags::DIR);
+        let p_idx = pb.freeze();
+        let pad_path = dir.join("pad.bin");
+        p_idx.save(&pad_path).unwrap();
+        let mut bad_pad = std::fs::read(&pad_path).unwrap();
+        let pad_off = 32 + 12 + 2;
+        bad_pad[pad_off] = 1;
+        std::fs::write(&pad_path, &bad_pad).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&pad_path),
+            Err(LoadError::Corrupt(_))
+        ));
+
+        // Bitflip in payload is caught by verify_mapped
+        let mut flipped = raw.clone();
+        flipped[32] ^= 1;
+        let flip_path = dir.join("flipped.bin");
+        std::fs::write(&flip_path, &flipped).unwrap();
+        let corrupt = Index::load_trusted(&flip_path).unwrap();
+        assert!(matches!(
+            corrupt.verify_mapped(),
+            Err(LoadError::ChecksumMismatch)
+        ));
+        drop(corrupt);
+
+        // Older version (< 4) rejected so caller falls back to Index::load
+        let mut v3 = raw;
+        v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let old = dir.join("v3.bin");
+        std::fs::write(&old, &v3).unwrap();
+        assert!(matches!(
+            Index::load_trusted(&old),
+            Err(LoadError::UnsupportedVersion(3))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

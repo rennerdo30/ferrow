@@ -785,5 +785,76 @@ fn implicit_path_separators_forward_slashes_and_doublestar_globs() {
     assert_eq!(
         par,
         vec!["README.md", "foo.md", "myfoo.md", "notes.txt", "sub"]
+
+fn trigram_arena_and_fast_path_parent_match_oracle_above_threshold() {
+    use ferrow_query::{CancelToken, count};
+    let index = ferrow_fixture::generate(70_000, 99);
+    // Find an actual directory in the generated tree to test `parent:` on.
+    let some_dir = (1..index.len() as u32)
+        .find(|&id| index.flags(id) & flags::DIR != 0)
+        .expect("fixture has dirs");
+    let mut dir_path = Vec::new();
+    index.path_bytes(some_dir, &mut dir_path);
+    let parent_query = format!("parent:\"{}\"", String::from_utf8_lossy(&dir_path));
+
+    let queries = [
+        "a",
+        "re",
+        "aa",
+        "report 2024",
+        "!tmp log",
+        "zzzz-no-hit-zzzz",
+        "文書",
+        "*.log",
+        "report*2024*",
+        "path:documents report",
+        "ext:txt;md",
+        "<a|re> !tmp",
+        "doc:",
+        "case:Report",
+        parent_query.as_str(),
+    ];
+    for text in queries {
+        let q = Query::parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        let expected = oracle(&index, &q);
+        for descending in [false, true] {
+            let mut want = expected.clone();
+            if descending {
+                want.reverse();
+            }
+            let full = search(
+                &index,
+                &q,
+                &SearchOptions {
+                    descending,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                full.hits, want,
+                "full search mismatch for {text:?} desc={descending}"
+            );
+            let page = search(
+                &index,
+                &q,
+                &SearchOptions {
+                    descending,
+                    limit: Some(50),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                page.hits,
+                want[..want.len().min(50)],
+                "page search mismatch for {text:?} desc={descending}"
+            );
+        }
+        let (c, cancelled) = count(&index, &q, &CancelToken::new());
+        assert!(!cancelled);
+        assert_eq!(c, expected.len(), "count mismatch for {text:?}");
+    }
+    assert!(
+        index.trigrams_if_ready().is_some(),
+        "trigram index should be built for 70k entries"
     );
 }

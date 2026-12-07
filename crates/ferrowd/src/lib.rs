@@ -111,6 +111,24 @@ impl Snapshot {
             mode: "loaded index file".into(),
         })
     }
+
+    /// Fast-path load for the service's own ACL-protected index file: maps in
+    /// < 1 ms without faulting the whole file for CRC-32. `serve` runs full
+    /// background verification (`Index::verify_mapped`) on the exact mapped
+    /// file once the event log is attached, evicting and rebuilding on error.
+    /// Falls back to [`from_file`] for older index versions or non-mappable files.
+    pub fn from_trusted_file(path: &std::path::Path) -> std::io::Result<Snapshot> {
+        let index = match Index::load_trusted(path) {
+            Ok(index) => index,
+            Err(_) => return Self::from_file(path),
+        };
+        Ok(Snapshot {
+            report: format!("loaded {} entries from {}", index.len(), path.display()),
+            index: Arc::new(index),
+            live: None,
+            mode: "loaded index file".into(),
+        })
+    }
 }
 
 /// The current snapshot, swap-able without blocking readers:
@@ -126,6 +144,7 @@ pub struct SnapshotStore {
 
 impl SnapshotStore {
     pub fn new(snapshot: Snapshot) -> SnapshotStore {
+        snapshot.index.warm_trigrams_background();
         SnapshotStore {
             inner: Arc::new(arc_swap::ArcSwap::from_pointee(snapshot)),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -158,6 +177,7 @@ impl SnapshotStore {
 
     /// Release every waiting `Watch` (server shutdown).
     pub fn close_watchers(&self) {
+        self.inner.load().index.retire_trigrams();
         let (closing, wake) = &*self.watchers;
         *closing.lock().unwrap_or_else(|e| e.into_inner()) = true;
         wake.notify_all();
@@ -174,9 +194,16 @@ impl SnapshotStore {
     }
 
     fn publish(&self, snapshot: Snapshot, retire: impl FnOnce(Arc<Snapshot>)) {
+        let new_index = snapshot.index.clone();
+        new_index.warm_trigrams_background();
         // swap returns the old Arc: reclamation happens after publication,
         // without holding a reader/writer or application publication lock.
         let old = self.inner.swap(Arc::new(snapshot));
+        // Cancel any in-flight warmup for a replaced base index; live-delta
+        // updates share the same `Arc<Index>` so their warmup keeps running.
+        if !Arc::ptr_eq(&old.index, &new_index) {
+            old.index.retire_trigrams();
+        }
         // Increment after publishing the pointer, before notifying persistence.
         // A saver reads the generation before acquiring its snapshot, so it
         // may conservatively save again but cannot certify an older snapshot.
@@ -281,6 +308,9 @@ pub fn initial_snapshot(config: &DaemonConfig) -> std::io::Result<Snapshot> {
     if let Some(path) = &config.index_path
         && path.exists()
     {
+        if config.endpoint == Endpoint::default_service() {
+            return Snapshot::from_trusted_file(path);
+        }
         return Snapshot::from_file(path);
     }
     if !config.roots.is_empty() {
@@ -947,6 +977,52 @@ pub fn serve(
     if system && let Some(index) = &config.index_path {
         eventlog::attach_beside(index);
     }
+    // Verify a trusted-mounted system index in the background against the exact
+    // mapped file (after `service.log` is attached). If corruption is ever
+    // detected, immediately evict the corrupt snapshot and rebuild cleanly.
+    let verify_worker = if system && store.get().index.is_mapped() {
+        let mapped_index = store.get().index.clone();
+        let verify_store = store.clone();
+        let verify_shutdown = shutdown.clone();
+        let walk_options = (!config.roots.is_empty()).then(|| config.walk_options());
+        let save_path = config.index_path.clone();
+        match std::thread::Builder::new()
+            .name("ferrow-index-verify".into())
+            .spawn(move || {
+                if let Err(e) = mapped_index.verify_mapped() {
+                    eventlog::warn(format!(
+                        "saved index failed background verification ({e}); rebuilding"
+                    ));
+                    if Arc::ptr_eq(&verify_store.get().index, &mapped_index) {
+                        verify_store.swap(Snapshot::empty());
+                        if let Some(opts) = walk_options
+                            && !verify_shutdown.is_requested()
+                        {
+                            verify_store.rescan(&opts);
+                            if let Some(path) = save_path {
+                                let _ = verify_store.get().index.save(&path);
+                            }
+                        }
+                    }
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                eventlog::warn(format!(
+                    "could not spawn background index verifier ({e}); verifying inline"
+                ));
+                if let Err(ve) = store.get().index.verify_mapped() {
+                    eventlog::warn(format!(
+                        "saved index failed verification ({ve}); starting empty"
+                    ));
+                    store.swap(Snapshot::empty());
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     // The development endpoint ignores the policy: it serves its owner only.
     let access = if system {
         // Read what the account rules need (the Unix UID_MIN) now, not on a request.
@@ -1035,6 +1111,9 @@ pub fn serve(
     }
     if let Some(worker) = persistence {
         worker.finish()?;
+    }
+    if let Some(worker) = verify_worker {
+        let _ = worker.join();
     }
     result
 }

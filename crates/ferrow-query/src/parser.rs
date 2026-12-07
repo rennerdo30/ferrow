@@ -464,7 +464,7 @@ impl Parser<'_> {
                 self.at += 1;
             }
         }
-        let mut text = self.input[value_start..self.at].to_string();
+        let raw = self.input[value_start..self.at].to_string();
         if quoted {
             self.at += 1;
         }
@@ -474,18 +474,19 @@ impl Parser<'_> {
         // `parent:` terms so forward-slash queries match backslash paths.
         if filter.is_none() && !regex {
             let has_sep = if cfg!(windows) {
-                text.contains(['/', '\\'])
+                raw.contains(['/', '\\'])
             } else {
-                text.contains('/')
+                raw.contains('/')
             };
             if has_sep {
                 path = true;
             }
         }
-        #[cfg(windows)]
-        if (path && !regex) || filter == Some("parent:") {
-            text = text.replace('/', "\\");
-        }
+        let text = if cfg!(windows) && ((path && !regex) || filter == Some("parent:")) {
+            raw.replace('/', "\\")
+        } else {
+            raw
+        };
         let kind_term = kind.map(|(name, exts)| Term {
             text: name.trim_end_matches(':').to_string(),
             negated: false,

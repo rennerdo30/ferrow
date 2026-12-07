@@ -756,12 +756,18 @@ impl IndexBuilder {
         );
         timings.fold = t.elapsed();
         let t = Instant::now();
-        crate::sort_names(
+        let scratch_dir = target
+            .path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        crate::sort_names_in_dir(
             regions.sorted,
             regions.name_off,
             regions.name_len,
             regions.arena,
             regions.folded,
+            Some(scratch_dir),
         );
         timings.sort = t.elapsed();
 
