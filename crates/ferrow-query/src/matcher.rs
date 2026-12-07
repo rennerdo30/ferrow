@@ -1,7 +1,198 @@
 use crate::{CancelToken, DateField, Expr, Filter, MetadataFilter, Pattern, Query, Term};
-use ferrow_index::{Index, ROOT_PARENT, SortKey, flags, fold_name};
+use ferrow_index::{Index, ROOT_PARENT, SortKey, TrigramIndex, flags, fold_name, trigram_bucket};
 use memchr::memmem;
 use std::ops::Range;
+
+/// Necessary block-level trigram filter derived from a query. Zero false
+/// negatives: any block containing a matching entry has its bit set.
+pub(crate) enum TrigramPlan {
+    All(Vec<usize>),
+    And(Vec<TrigramPlan>),
+    Or(Vec<TrigramPlan>),
+}
+
+impl TrigramPlan {
+    pub(crate) fn eval(&self, tri: &TrigramIndex) -> Vec<u64> {
+        let w = tri.words_per_bucket();
+        match self {
+            TrigramPlan::All(buckets) => {
+                let mut out = tri.bucket(buckets[0]).to_vec();
+                for &b in &buckets[1..] {
+                    let mut any = false;
+                    for (dst, &src) in out.iter_mut().zip(tri.bucket(b)) {
+                        *dst &= src;
+                        any |= *dst != 0;
+                    }
+                    if !any {
+                        break;
+                    }
+                }
+                out
+            }
+            TrigramPlan::And(kids) => {
+                let mut out = kids[0].eval(tri);
+                for kid in &kids[1..] {
+                    if out.iter().all(|&x| x == 0) {
+                        break;
+                    }
+                    let mask = kid.eval(tri);
+                    for (dst, src) in out.iter_mut().zip(mask) {
+                        *dst &= src;
+                    }
+                }
+                out
+            }
+            TrigramPlan::Or(kids) => {
+                let mut out = vec![0u64; w];
+                for kid in kids {
+                    let mask = kid.eval(tri);
+                    for (dst, src) in out.iter_mut().zip(mask) {
+                        *dst |= src;
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+fn push_trigrams(bytes: &[u8], out: &mut Vec<usize>) {
+    if bytes.len() >= 3 {
+        for w in bytes.windows(3) {
+            out.push(trigram_bucket(w[0], w[1], w[2]));
+        }
+    }
+}
+
+fn finalize_buckets(mut buckets: Vec<usize>) -> Option<TrigramPlan> {
+    if buckets.is_empty() {
+        return None;
+    }
+    buckets.sort_unstable();
+    buckets.dedup();
+    buckets.truncate(16);
+    Some(TrigramPlan::All(buckets))
+}
+
+fn ascii_lower_if_needed(bytes: &[u8], case_sensitive: bool) -> std::borrow::Cow<'_, [u8]> {
+    if case_sensitive {
+        std::borrow::Cow::Owned(bytes.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    }
+}
+
+fn term_trigrams(p: &Prepared) -> Option<TrigramPlan> {
+    let t = &p.term;
+    if t.negated || t.path {
+        return None;
+    }
+    match &t.pattern {
+        Pattern::Literal => {
+            if p.needle.len() < 3 || (t.case_sensitive && !p.needle.is_ascii()) {
+                return None;
+            }
+            let bytes = ascii_lower_if_needed(&p.needle, t.case_sensitive);
+            let mut buckets = Vec::new();
+            push_trigrams(&bytes, &mut buckets);
+            finalize_buckets(buckets)
+        }
+        Pattern::Wildcard => {
+            if t.case_sensitive && !p.needle.is_ascii() {
+                return None;
+            }
+            let bytes = ascii_lower_if_needed(&p.needle, t.case_sensitive);
+            let mut buckets = Vec::new();
+            let prefix = bytes
+                .split(|b| *b == b'*' || *b == b'?')
+                .next()
+                .unwrap_or_default();
+            if prefix.len() >= 2 {
+                buckets.push(trigram_bucket(0, prefix[0], prefix[1]));
+            }
+            let suffix = bytes
+                .rsplit(|b| *b == b'*' || *b == b'?')
+                .next()
+                .unwrap_or_default();
+            if suffix.len() >= 2 {
+                buckets.push(trigram_bucket(
+                    suffix[suffix.len() - 2],
+                    suffix[suffix.len() - 1],
+                    0,
+                ));
+            }
+            for piece in bytes.split(|b| *b == b'*' || *b == b'?') {
+                push_trigrams(piece, &mut buckets);
+            }
+            finalize_buckets(buckets)
+        }
+        Pattern::Filter(Filter::Extension(exts)) => {
+            if exts.is_empty() || exts.len() > 48 {
+                return None;
+            }
+            let mut plans = Vec::with_capacity(exts.len());
+            for ext in exts {
+                if ext.is_empty() || (t.case_sensitive && !ext.is_ascii()) {
+                    return None;
+                }
+                let f = folded(ext.as_bytes(), false);
+                let mut dot_ext = Vec::with_capacity(1 + f.len());
+                dot_ext.push(b'.');
+                dot_ext.extend_from_slice(&f);
+                let mut buckets = Vec::new();
+                buckets.push(trigram_bucket(
+                    dot_ext[dot_ext.len() - 2],
+                    dot_ext[dot_ext.len() - 1],
+                    0,
+                ));
+                push_trigrams(&dot_ext, &mut buckets);
+                plans.push(finalize_buckets(buckets)?);
+            }
+            if plans.len() == 1 {
+                plans.pop()
+            } else {
+                Some(TrigramPlan::Or(plans))
+            }
+        }
+        Pattern::WordLiteral(r) | Pattern::Regex(r) => {
+            if r.prefix.len() < 3 || !r.prefix.is_ascii() {
+                return None;
+            }
+            let lower = r.prefix.to_ascii_lowercase();
+            let mut buckets = Vec::new();
+            push_trigrams(&lower, &mut buckets);
+            finalize_buckets(buckets)
+        }
+        _ => None,
+    }
+}
+
+fn expr_trigrams(expr: &Expr, terms: &[Prepared]) -> Option<TrigramPlan> {
+    match expr {
+        Expr::Term(i) => term_trigrams(&terms[*i]),
+        Expr::And(v) => {
+            let mut kids: Vec<TrigramPlan> =
+                v.iter().filter_map(|e| expr_trigrams(e, terms)).collect();
+            match kids.len() {
+                0 => None,
+                1 => kids.pop(),
+                _ => Some(TrigramPlan::And(kids)),
+            }
+        }
+        Expr::Or(v) => {
+            let mut kids = Vec::with_capacity(v.len());
+            for e in v {
+                kids.push(expr_trigrams(e, terms)?);
+            }
+            match kids.len() {
+                0 => None,
+                1 => kids.pop(),
+                _ => Some(TrigramPlan::Or(kids)),
+            }
+        }
+        Expr::Not(_) => None,
+    }
+}
 
 fn folded(bytes: &[u8], case: bool) -> Vec<u8> {
     if case {
@@ -66,6 +257,12 @@ struct Prepared {
     finder: memmem::Finder<'static>,
     pieces: Vec<memmem::Finder<'static>>,
     extensions: Extensions,
+    /// For `Filter::Parent`: exact directory ids matching `needle` (resolved
+    /// once via binary search on `index.sorted()` when ASCII-safe).
+    resolved_parents: Option<Vec<u32>>,
+    /// True for a `path:` literal containing no platform separator and safe to
+    /// test per-component with the directory cache.
+    fast_path_literal: bool,
 }
 
 /// An extension list prepared for one lookup per entry. Extensions of up
@@ -123,6 +320,12 @@ impl Prepared {
             Pattern::Regex(r) => finder(&r.prefix),
             _ => finder(&needle),
         };
+        let sep = std::path::MAIN_SEPARATOR as u8;
+        let fast_path_literal = term.path
+            && matches!(term.pattern, Pattern::Literal)
+            && !needle.is_empty()
+            && !needle.contains(&sep)
+            && (term.case_sensitive || needle.is_ascii() || std::str::from_utf8(&needle).is_ok());
         Self {
             term: term.clone(),
             needle,
@@ -135,6 +338,8 @@ impl Prepared {
                 ),
                 _ => Extensions::default(),
             },
+            resolved_parents: None,
+            fast_path_literal,
         }
     }
     fn text_match(&self, hay: &[u8], cancel: &CancelToken) -> bool {
@@ -173,15 +378,50 @@ impl Prepared {
     }
 }
 
+const DIR_CACHE_SIZE: usize = 1024;
+const DIR_CACHE_MASK: usize = DIR_CACHE_SIZE - 1;
+
+/// Per-worker direct-mapped directory match cache entry for `path:<literal>`.
+#[derive(Clone, Copy)]
+struct DirCacheSlot {
+    dir_id: u32,
+    term_idx: u16,
+    /// 0 = empty, 1 = no match (all ancestors valid UTF-8), 2 = match (valid UTF-8),
+    /// 3 = ancestor chain contains `NAME_NOT_UTF8` (needs full-path fallback).
+    state: u8,
+}
+
+impl Default for DirCacheSlot {
+    fn default() -> Self {
+        Self {
+            dir_id: u32::MAX,
+            term_idx: u16::MAX,
+            state: 0,
+        }
+    }
+}
+
 /// Buffers belong to one worker and are reused for every candidate.
-#[derive(Default)]
 pub(crate) struct Scratch {
     path: Vec<u8>,
     folded: Vec<u8>,
     chain: Vec<u32>,
     ready: Option<u32>,
-    component: Vec<u8>,
+    dir_cache: Box<[DirCacheSlot; DIR_CACHE_SIZE]>,
 }
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            path: Vec::new(),
+            folded: Vec::new(),
+            chain: Vec::new(),
+            ready: None,
+            dir_cache: Box::new([DirCacheSlot::default(); DIR_CACHE_SIZE]),
+        }
+    }
+}
+
 impl Scratch {
     fn path(&mut self, index: &Index, id: u32, cancel: &CancelToken) -> bool {
         if self.ready == Some(id) {
@@ -202,6 +442,7 @@ impl Scratch {
             }
         }
         let sep = std::path::MAIN_SEPARATOR as u8;
+        let mut any_non_utf8 = false;
         for (i, &part) in self.chain.iter().rev().enumerate() {
             if i.is_multiple_of(64) && cancel.is_cancelled() {
                 return false;
@@ -211,12 +452,12 @@ impl Scratch {
                 self.folded.push(sep);
             }
             self.path.extend_from_slice(index.name(part));
-            fold_name(index.name(part), &mut self.component);
-            self.folded.extend_from_slice(&self.component);
+            self.folded.extend_from_slice(index.folded_name(part));
+            any_non_utf8 |= index.flags(part) & flags::NAME_NOT_UTF8 != 0;
         }
         // One invalid component makes fold_name's full-path contract
         // ASCII-only, including otherwise valid Unicode ancestors.
-        if std::str::from_utf8(&self.path).is_err() {
+        if any_non_utf8 {
             self.folded.clear();
             for chunk in self.path.chunks(65536) {
                 if cancel.is_cancelled() {
@@ -227,6 +468,71 @@ impl Scratch {
         }
         self.ready = Some(id);
         true
+    }
+
+    /// Check whether `dir_id` or any ancestor matches `finder`, caching each
+    /// directory's result in `dir_cache`. Returns `1` (no), `2` (yes), or `3`
+    /// (needs full-path fallback due to non-UTF-8 ancestor with non-ASCII
+    /// case-insensitive needle).
+    fn ancestor_literal_state(
+        &mut self,
+        index: &Index,
+        dir_id: u32,
+        term_idx: u16,
+        p: &Prepared,
+        cancel: &CancelToken,
+    ) -> Option<u8> {
+        if dir_id == ROOT_PARENT {
+            return Some(1);
+        }
+        let case_sensitive = p.term.case_sensitive;
+        let ascii_needle = p.needle.is_ascii();
+        let finder = &p.finder;
+        let slot_idx = (dir_id as usize).wrapping_mul(0x9E37_79B1) & DIR_CACHE_MASK;
+        let cached = self.dir_cache[slot_idx];
+        if cached.state != 0 && cached.dir_id == dir_id && cached.term_idx == term_idx {
+            return Some(cached.state);
+        }
+        // Walk up until we hit ROOT_PARENT or a cached directory.
+        self.chain.clear();
+        let mut cur = dir_id;
+        let mut base_state = 1u8;
+        while cur != ROOT_PARENT {
+            if self.chain.len().is_multiple_of(64) && cancel.is_cancelled() {
+                return None;
+            }
+            let s_idx = (cur as usize).wrapping_mul(0x9E37_79B1) & DIR_CACHE_MASK;
+            let entry = self.dir_cache[s_idx];
+            if entry.state != 0 && entry.dir_id == cur && entry.term_idx == term_idx {
+                base_state = entry.state;
+                break;
+            }
+            self.chain.push(cur);
+            cur = index.parent(cur);
+        }
+        // Propagate top-down and cache every visited directory.
+        let mut state = base_state;
+        for &d in self.chain.iter().rev() {
+            if !case_sensitive && !ascii_needle && (index.flags(d) & flags::NAME_NOT_UTF8 != 0) {
+                state = 3;
+            } else if state == 1 {
+                let hay = if case_sensitive {
+                    index.name(d)
+                } else {
+                    index.folded_name(d)
+                };
+                if finder.find(hay).is_some() {
+                    state = 2;
+                }
+            }
+            let s_idx = (d as usize).wrapping_mul(0x9E37_79B1) & DIR_CACHE_MASK;
+            self.dir_cache[s_idx] = DirCacheSlot {
+                dir_id: d,
+                term_idx,
+                state,
+            };
+        }
+        Some(state)
     }
 }
 
@@ -280,10 +586,33 @@ pub(crate) trait EntryMatcher: Sync {
     fn prefilter(&self, _index: &Index, _id: u32, _: &mut Scratch, _: &CancelToken) -> bool {
         true
     }
+    /// Optional block-level trigram filter plan (zero false negatives).
+    fn trigram_plan(&self) -> Option<&TrigramPlan> {
+        None
+    }
+    /// Optional contiguous-arena SIMD scan anchor: `(finder, case_sensitive, skip_idx)`
+    /// for queries where every hit must contain `finder` in its name.
+    fn arena_anchor(&self) -> Option<(&memmem::Finder<'static>, bool, usize)> {
+        None
+    }
+    /// Test all conditions other than the `arena_anchor` term `skip_idx`.
+    fn matches_after_anchor(
+        &self,
+        index: &Index,
+        id: u32,
+        _skip_idx: usize,
+        scratch: &mut Scratch,
+        cancel: &CancelToken,
+    ) -> bool {
+        self.matches(index, id, scratch, cancel)
+    }
 }
 pub(crate) struct PlainMatcher {
     // Preserve main's compact layout and exact memmem loop.
     finders: Vec<(memmem::Finder<'static>, bool, bool)>,
+    trigrams: Option<TrigramPlan>,
+    /// Index of the longest positive literal finder, for contiguous arena scan.
+    anchor: Option<usize>,
 }
 impl EntryMatcher for PlainMatcher {
     const CANCELLABLE_TERM: bool = false;
@@ -302,6 +631,41 @@ impl EntryMatcher for PlainMatcher {
     #[inline]
     fn prefilter(&self, index: &Index, id: u32, _: &mut Scratch, _: &CancelToken) -> bool {
         self.test(index, id)
+    }
+    fn trigram_plan(&self) -> Option<&TrigramPlan> {
+        self.trigrams.as_ref()
+    }
+    fn arena_anchor(&self) -> Option<(&memmem::Finder<'static>, bool, usize)> {
+        let idx = self.anchor?;
+        let (finder, _, case_sensitive) = &self.finders[idx];
+        Some((finder, *case_sensitive, idx))
+    }
+    #[inline]
+    fn matches_after_anchor(
+        &self,
+        index: &Index,
+        id: u32,
+        skip_idx: usize,
+        _: &mut Scratch,
+        _: &CancelToken,
+    ) -> bool {
+        if self.finders.len() == 1 {
+            return true;
+        }
+        self.finders
+            .iter()
+            .enumerate()
+            .all(|(i, (finder, negated, case_sensitive))| {
+                if i == skip_idx {
+                    return true;
+                }
+                let haystack = if *case_sensitive {
+                    index.name(id)
+                } else {
+                    index.folded_name(id)
+                };
+                finder.find(haystack).is_some() != *negated
+            })
     }
 }
 impl PlainMatcher {
@@ -336,23 +700,50 @@ impl Matcher {
         {
             #[cfg(feature = "test-hooks")]
             COMPACT_PLAN.with(|plan| plan.set(Some(true)));
+            let finders: Vec<_> = query
+                .terms
+                .iter()
+                .map(|t| {
+                    (
+                        finder(&folded(t.text.as_bytes(), t.case_sensitive)),
+                        t.negated,
+                        t.case_sensitive,
+                    )
+                })
+                .collect();
+            let mut buckets = Vec::new();
+            for (f, negated, case_sensitive) in &finders {
+                if *negated {
+                    continue;
+                }
+                let needle = f.needle();
+                if needle.len() >= 3 && (!*case_sensitive || needle.is_ascii()) {
+                    let bytes = ascii_lower_if_needed(needle, *case_sensitive);
+                    push_trigrams(&bytes, &mut buckets);
+                }
+            }
+            let trigrams = finalize_buckets(buckets);
+            let anchor = finders
+                .iter()
+                .enumerate()
+                .filter(|(_, (f, negated, _))| !*negated && !f.needle().is_empty())
+                .max_by_key(|(_, (f, _, _))| f.needle().len())
+                .map(|(i, _)| i);
             return Self::Plain(PlainMatcher {
-                finders: query
-                    .terms
-                    .iter()
-                    .map(|t| {
-                        (
-                            finder(&folded(t.text.as_bytes(), t.case_sensitive)),
-                            t.negated,
-                            t.case_sensitive,
-                        )
-                    })
-                    .collect(),
+                finders,
+                trigrams,
+                anchor,
             });
         }
         #[cfg(feature = "test-hooks")]
         COMPACT_PLAN.with(|plan| plan.set(Some(false)));
         Self::General(GeneralMatcher::new(query))
+    }
+
+    pub(crate) fn bind_index(&mut self, index: &Index, cancel: &CancelToken) {
+        if let Self::General(g) = self {
+            g.bind_index(index, cancel);
+        }
     }
 }
 pub(crate) struct GeneralMatcher {
@@ -361,6 +752,7 @@ pub(crate) struct GeneralMatcher {
     /// Top-level conjuncts that read only id-ordered per-entry data (see
     /// `cheap` in `new`): no path rebuild, no regex, no parent chain.
     prefilter: Vec<Expr>,
+    trigrams: Option<TrigramPlan>,
 }
 impl EntryMatcher for GeneralMatcher {
     const CANCELLABLE_TERM: bool = true;
@@ -387,6 +779,9 @@ impl EntryMatcher for GeneralMatcher {
         self.prefilter
             .iter()
             .all(|e| self.eval(e, index, id, scratch, cancel))
+    }
+    fn trigram_plan(&self) -> Option<&TrigramPlan> {
+        self.trigrams.as_ref()
     }
 }
 impl GeneralMatcher {
@@ -504,10 +899,91 @@ impl GeneralMatcher {
             Some(e) if cheap(e, &query.terms) => vec![e.clone()],
             _ => Vec::new(),
         };
+        let terms: Vec<Prepared> = query.terms.iter().map(Prepared::new).collect();
+        let trigrams = expression.as_ref().and_then(|e| expr_trigrams(e, &terms));
         Self {
-            terms: query.terms.iter().map(Prepared::new).collect(),
+            terms,
             expression,
             prefilter,
+            trigrams,
+        }
+    }
+
+    /// Resolve `Filter::Parent` terms once via binary search on `index.sorted()`,
+    /// turning per-entry full-path reconstruction into an O(1) parent-id check.
+    fn bind_index(&mut self, index: &Index, cancel: &CancelToken) {
+        let sep = std::path::MAIN_SEPARATOR as u8;
+        let sorted = index.sorted();
+        let mut scratch = Scratch::default();
+        for p in &mut self.terms {
+            if !matches!(p.term.pattern, Pattern::Filter(Filter::Parent(_))) {
+                continue;
+            }
+            let raw_last = match p.needle.iter().rposition(|&b| b == sep) {
+                Some(at) if at + 1 < p.needle.len() => &p.needle[at + 1..],
+                _ => p.needle.as_slice(),
+            };
+            if raw_last.is_empty() || !p.needle.is_ascii() {
+                continue;
+            }
+            let mut matched = Vec::new();
+            let mut probe = |slice: &[u8]| {
+                let key = slice.to_ascii_lowercase();
+                let lo = sorted.partition_point(|&id| index.folded_name(id) < key.as_slice());
+                let hi =
+                    sorted[lo..].partition_point(|&id| index.folded_name(id) == key.as_slice());
+                for &cand in &sorted[lo..lo + hi] {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    scratch.ready = None;
+                    if scratch.path(index, cand, cancel) {
+                        let path_bytes = if p.term.case_sensitive {
+                            &scratch.path
+                        } else {
+                            &scratch.folded
+                        };
+                        if path_bytes == &p.needle {
+                            matched.push(cand);
+                        }
+                    }
+                }
+            };
+            probe(raw_last);
+            if raw_last.len() != p.needle.len() {
+                // Also match an indexed root whose own stored name contains separators.
+                probe(&p.needle);
+            }
+            matched.sort_unstable();
+            matched.dedup();
+            p.resolved_parents = Some(matched);
+        }
+        let has_resolved_parent = self.terms.iter().any(|t| t.resolved_parents.is_some());
+        if has_resolved_parent {
+            let is_fast = |expr: &Expr| -> bool {
+                fn check(expr: &Expr, terms: &[Prepared]) -> bool {
+                    match expr {
+                        Expr::Term(i) => {
+                            let p = &terms[*i];
+                            match p.term.pattern {
+                                Pattern::Filter(Filter::Metadata(_) | Filter::Extension(_))
+                                | Pattern::EntryType => true,
+                                Pattern::Filter(Filter::Parent(_)) => p.resolved_parents.is_some(),
+                                Pattern::Literal | Pattern::Wildcard => !p.term.path,
+                                _ => false,
+                            }
+                        }
+                        Expr::Not(e) => check(e, terms),
+                        Expr::And(v) | Expr::Or(v) => v.iter().all(|e| check(e, terms)),
+                    }
+                }
+                check(expr, &self.terms)
+            };
+            self.prefilter = match &self.expression {
+                Some(Expr::And(v)) => v.iter().filter(|e| is_fast(e)).cloned().collect(),
+                Some(e) if is_fast(e) => vec![e.clone()],
+                _ => Vec::new(),
+            };
         }
     }
     fn eval(
@@ -528,13 +1004,14 @@ impl GeneralMatcher {
                     .term
                     .directory
                     .is_none_or(|d| d == (index.flags(id) & flags::DIR != 0))
-                    && self.term(p, index, id, scratch, cancel);
+                    && self.term(*i, p, index, id, scratch, cancel);
                 found != p.term.negated
             }
         }
     }
     fn term(
         &self,
+        term_idx: usize,
         p: &Prepared,
         index: &Index,
         id: u32,
@@ -559,9 +1036,18 @@ impl GeneralMatcher {
                 dot != 0 && dot + 1 < name.len() && p.extensions.contains(&name[dot + 1..])
             }
             Pattern::Filter(Filter::Parent(_)) => {
-                let id = index.parent(id);
-                id != ROOT_PARENT
-                    && s.path(index, id, cancel)
+                let parent_id = index.parent(id);
+                if parent_id == ROOT_PARENT {
+                    return false;
+                }
+                if let Some(resolved) = &p.resolved_parents {
+                    return match resolved.as_slice() {
+                        [] => false,
+                        [only] => parent_id == *only,
+                        many => many.binary_search(&parent_id).is_ok(),
+                    };
+                }
+                s.path(index, parent_id, cancel)
                     && (if p.term.case_sensitive {
                         &s.path
                     } else {
@@ -581,6 +1067,32 @@ impl GeneralMatcher {
                 depth == *want
             }
             _ => {
+                if p.fast_path_literal && term_idx < u16::MAX as usize {
+                    let ascii_needle = p.needle.is_ascii();
+                    let self_non_utf8 = !p.term.case_sensitive
+                        && !ascii_needle
+                        && (index.flags(id) & flags::NAME_NOT_UTF8 != 0);
+                    if !self_non_utf8 {
+                        let parent_id = index.parent(id);
+                        let Some(anc_state) =
+                            s.ancestor_literal_state(index, parent_id, term_idx as u16, p, cancel)
+                        else {
+                            return false;
+                        };
+                        match anc_state {
+                            2 => return true,
+                            1 => {
+                                let name = if p.term.case_sensitive {
+                                    index.name(id)
+                                } else {
+                                    index.folded_name(id)
+                                };
+                                return p.finder.find(name).is_some();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let regex = matches!(p.term.pattern, Pattern::Regex(_));
                 let hay = if p.term.path {
                     if !s.path(index, id, cancel) {

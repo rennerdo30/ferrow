@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use ferrow_index::Index;
+use ferrow_index::{Index, TRIGRAM_BLOCK, TRIGRAM_MIN_ENTRIES};
 pub use ferrow_index::{SortKey, SortStatus};
 
 use rayon::prelude::*;
@@ -178,7 +178,8 @@ fn search_impl<const TIMED: bool>(
     options: &SearchOptions,
 ) -> (SearchResult, QueryTimings) {
     let started = TIMED.then(std::time::Instant::now);
-    let matcher = Matcher::new(query);
+    let mut matcher = Matcher::new(query);
+    matcher.bind_index(index, &options.cancel);
     let (result, mut timings) = match &matcher {
         Matcher::Plain(m) => search_prepared::<TIMED, _>(index, m, options, started),
         Matcher::General(m) => search_prepared::<TIMED, _>(index, m, options, started),
@@ -251,6 +252,86 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
             allowed.len() * 64 >= index.len(),
             "allowed set must cover every id"
         );
+    }
+    #[cfg(feature = "test-hooks")]
+    let has_block_hook = options.on_block.is_some();
+    #[cfg(not(feature = "test-hooks"))]
+    let has_block_hook = false;
+
+    // Fast path: when a block-level trigram plan prunes enough of the index
+    // (or on an unlimited search), scan ONLY surviving 256-entry blocks in
+    // parallel and sort the matching hits directly — skipping both the full
+    // arena scan and the 5M-27M `sorted` walk.
+    if !has_block_hook
+        && sorted.len() == index.len()
+        && index.len() >= TRIGRAM_MIN_ENTRIES
+        && options.limit != Some(0)
+        && let Some(plan) = matcher.trigram_plan()
+    {
+        let should_build = options.limit.is_none()
+            || index.trigrams_if_ready().is_some()
+            || sample_is_selective(index, matcher, sorted.len(), options.limit, &options.cancel);
+        if should_build && let Some(tri) = index.trigrams_or_build(&options.cancel.flag) {
+            let block_mask = plan.eval(tri);
+            let surviving: usize = block_mask.iter().map(|w| w.count_ones() as usize).sum();
+            let use_sparse = match options.limit {
+                None => surviving * 5 <= tri.num_blocks() * 4,
+                Some(_) => surviving * 8 <= tri.num_blocks(),
+            };
+            if use_sparse {
+                if let Some(t) = started {
+                    timings.prepare = t.elapsed();
+                }
+                let scan_started = TIMED.then(std::time::Instant::now);
+                let (mut hits, examined) = scan_trigram_blocks(
+                    index,
+                    matcher,
+                    &block_mask,
+                    options.allowed.as_deref().map(Vec::as_slice),
+                    &options.cancel,
+                );
+                if let Some(t) = scan_started {
+                    timings.scan = t.elapsed();
+                }
+                let collect_started = TIMED.then(std::time::Instant::now);
+                let cancelled = options.cancel.is_cancelled();
+                if cancelled {
+                    hits.clear();
+                } else {
+                    let (eff_sort, eff_desc) = if metadata_order.is_some() {
+                        (options.sort, options.descending)
+                    } else if options.sort == SortKey::Name {
+                        (SortKey::Name, options.descending)
+                    } else {
+                        (SortKey::Name, false)
+                    };
+                    sort_hits_in_place(index, &mut hits, eff_sort, eff_desc, options.limit);
+                }
+                if let Some(t) = collect_started {
+                    timings.collect = t.elapsed();
+                }
+                let visited_out = if options.limit.is_none() && !cancelled {
+                    index.len()
+                } else {
+                    examined.min(index.len().saturating_sub(1))
+                };
+                let result = SearchResult {
+                    sort_status: if metadata_order.is_some() || options.sort == SortKey::Name {
+                        SortStatus::Ready
+                    } else {
+                        sort_status
+                    },
+                    sort_unavailable: None,
+                    hits,
+                    cancelled,
+                    visited: visited_out,
+                };
+                if let Some(t) = started {
+                    timings.total = t.elapsed();
+                }
+                return (result, timings);
+            }
+        }
     }
     let combine = |pre: Option<Vec<u64>>| -> Option<std::borrow::Cow<'_, [u64]>> {
         match (pre, options.allowed.as_deref()) {
@@ -550,6 +631,159 @@ fn build_prefilter_bits<M: EntryMatcher>(
     bits
 }
 
+fn sample_is_selective<M: EntryMatcher>(
+    index: &Index,
+    matcher: &M,
+    candidates: usize,
+    limit: Option<usize>,
+    cancel: &CancelToken,
+) -> bool {
+    let n = index.len();
+    if candidates < PREFILTER_MIN_ENTRIES {
+        return false;
+    }
+    let stride = n / PREFILTER_SAMPLE_RUNS;
+    let (mut sampled, mut passed, mut hits) = (0usize, 0usize, 0usize);
+    let mut scratch = Scratch::default();
+    for run in 0..PREFILTER_SAMPLE_RUNS {
+        let start = run * stride;
+        for id in start..(start + PREFILTER_SAMPLE_RUN).min(n) {
+            sampled += 1;
+            if matcher.prefilter(index, id as u32, &mut scratch, cancel) {
+                passed += 1;
+                if limit.is_some() {
+                    hits += usize::from(matcher.matches(index, id as u32, &mut scratch, cancel));
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let fills_early =
+            limit.is_some_and(|limit| hits > 0 && limit.saturating_mul(sampled) / hits <= n / 64);
+        if passed * 2 > sampled || fills_early {
+            return false;
+        }
+    }
+    match limit {
+        None => passed * 2 < sampled,
+        Some(limit) => hits == 0 || (limit.saturating_mul(sampled) / hits).min(candidates) > n / 8,
+    }
+}
+
+/// Scan only the 256-entry blocks whose bit is set in `block_mask` in parallel,
+/// returning all matching entry ids and the exact number of entries examined.
+fn scan_trigram_blocks<M: EntryMatcher>(
+    index: &Index,
+    matcher: &M,
+    block_mask: &[u64],
+    allowed: Option<&[u64]>,
+    cancel: &CancelToken,
+) -> (Vec<u32>, usize) {
+    let n = index.len();
+    let examined = AtomicUsize::new(0);
+    let per_word: Vec<Vec<u32>> = block_mask
+        .par_iter()
+        .enumerate()
+        .filter(|(_, word)| **word != 0)
+        .map(|(word_idx, &word)| {
+            let mut found = Vec::new();
+            let mut scratch = Scratch::default();
+            let mut w = word;
+            let mut local_examined = 0usize;
+            while w != 0 {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let block = word_idx * 64 + bit;
+                let start = block * TRIGRAM_BLOCK;
+                if start >= n {
+                    break;
+                }
+                let end = (start + TRIGRAM_BLOCK).min(n);
+                for id in start..end {
+                    if let Some(allow) = allowed
+                        && (allow[id / 64] >> (id % 64)) & 1 == 0
+                    {
+                        continue;
+                    }
+                    if matcher.matches(index, id as u32, &mut scratch, cancel) {
+                        found.push(id as u32);
+                    }
+                }
+                local_examined += end - start;
+            }
+            examined.fetch_add(local_examined, Ordering::Relaxed);
+            found
+        })
+        .collect();
+    let total_hits: usize = per_word.iter().map(Vec::len).sum();
+    let mut hits = Vec::with_capacity(total_hits);
+    for chunk in per_word {
+        hits.extend_from_slice(&chunk);
+    }
+    (hits, examined.into_inner())
+}
+
+/// Sort `hits` in place into the exact order produced by an ordered scan over
+/// `index`, using O(H) partial selection when `limit` is small relative to `hits`.
+fn sort_hits_in_place(
+    index: &Index,
+    hits: &mut Vec<u32>,
+    sort: SortKey,
+    descending: bool,
+    limit: Option<usize>,
+) {
+    if hits.len() <= 1 {
+        if let Some(lim) = limit {
+            hits.truncate(lim);
+        }
+        return;
+    }
+    let cmp_name = |a: u32, b: u32| -> std::cmp::Ordering {
+        index
+            .folded_name(a)
+            .cmp(index.folded_name(b))
+            .then_with(|| index.name(a).cmp(index.name(b)))
+            .then_with(|| a.cmp(&b))
+    };
+    let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
+        if sort == SortKey::Name {
+            let o = cmp_name(a, b);
+            return if descending { o.reverse() } else { o };
+        }
+        let va = index.metadata_value(sort, a);
+        let vb = index.metadata_value(sort, b);
+        match (va, vb) {
+            (Some(x), Some(y)) => {
+                let o = x.cmp(&y);
+                (if descending { o.reverse() } else { o }).then_with(|| cmp_name(a, b))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => cmp_name(a, b),
+        }
+    };
+    if let Some(lim) = limit
+        && lim < hits.len()
+    {
+        if lim == 0 {
+            hits.clear();
+            return;
+        }
+        if lim * 4 < hits.len() {
+            hits.select_nth_unstable_by(lim, cmp);
+            hits.truncate(lim);
+        }
+    }
+    hits.par_sort_unstable_by(cmp);
+    if let Some(lim) = limit {
+        hits.truncate(lim);
+    }
+}
+
 /// Count all hits without storing them. Returns the count found and
 /// whether the count was cut short by cancellation.
 pub fn count(index: &Index, query: &Query, cancel: &CancelToken) -> (usize, bool) {
@@ -588,7 +822,8 @@ fn count_impl<const TIMED: bool>(
     allowed: Option<&[u64]>,
 ) -> ((usize, bool), QueryTimings) {
     let started = TIMED.then(std::time::Instant::now);
-    let matcher = Matcher::new(query);
+    let mut matcher = Matcher::new(query);
+    matcher.bind_index(index, cancel);
     let (result, mut timings) = match &matcher {
         Matcher::Plain(m) => count_prepared::<TIMED, _>(index, m, cancel, started, allowed),
         Matcher::General(m) => count_prepared::<TIMED, _>(index, m, cancel, started, allowed),
@@ -608,37 +843,183 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
     allowed: Option<&[u64]>,
 ) -> ((usize, bool), QueryTimings) {
     let mut timings = QueryTimings::default();
+    let candidates = matcher.candidates(index);
+    let use_candidates = candidates.len() < index.len();
+    let block_mask = if !use_candidates
+        && index.len() >= TRIGRAM_MIN_ENTRIES
+        && let Some(plan) = matcher.trigram_plan()
+        && let Some(tri) = index.trigrams_or_build(&cancel.flag)
+    {
+        let mask = plan.eval(tri);
+        let surviving: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+        (surviving * 5 <= tri.num_blocks() * 4).then_some(mask)
+    } else {
+        None
+    };
     if let Some(t) = started {
         timings.prepare = t.elapsed();
     }
     let scan_started = TIMED.then(std::time::Instant::now);
-    let total = (0..index.len().div_ceil(BLOCK_SIZE))
-        .into_par_iter()
-        .map(|chunk| {
-            let mut scratch = Scratch::default();
-            let start = chunk * BLOCK_SIZE;
-            let end = (start + BLOCK_SIZE).min(index.len());
-            let mut total = 0;
-            for start in (start..end).step_by(CANCEL_INTERVAL) {
-                if cancel.is_cancelled() {
-                    break;
+    let total: usize = if use_candidates {
+        candidates
+            .par_chunks(BLOCK_SIZE)
+            .map(|chunk| {
+                let mut scratch = Scratch::default();
+                let mut local = 0usize;
+                for sub in chunk.chunks(CANCEL_INTERVAL) {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    local += match allowed {
+                        None => sub
+                            .iter()
+                            .filter(|&&id| matcher.matches(index, id, &mut scratch, cancel))
+                            .count(),
+                        Some(bits) => sub
+                            .iter()
+                            .filter(|&&id| {
+                                (bits[id as usize / 64] >> (id % 64)) & 1 != 0
+                                    && matcher.matches(index, id, &mut scratch, cancel)
+                            })
+                            .count(),
+                    };
                 }
-                let range = start..(start + CANCEL_INTERVAL).min(end);
-                total += match allowed {
-                    None => range
-                        .filter(|&id| matcher.matches(index, id as u32, &mut scratch, cancel))
-                        .count(),
-                    Some(bits) => range
-                        .filter(|&id| {
-                            bits[id / 64] >> (id % 64) & 1 != 0
-                                && matcher.matches(index, id as u32, &mut scratch, cancel)
-                        })
-                        .count(),
+                local
+            })
+            .sum()
+    } else if let Some(mask) = block_mask {
+        let n = index.len();
+        mask.par_iter()
+            .enumerate()
+            .filter(|(_, word)| **word != 0)
+            .map(|(word_idx, &word)| {
+                let mut scratch = Scratch::default();
+                let mut local = 0usize;
+                let mut w = word;
+                while w != 0 {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let start = (word_idx * 64 + bit) * TRIGRAM_BLOCK;
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + TRIGRAM_BLOCK).min(n);
+                    local += match allowed {
+                        None => (start..end)
+                            .filter(|&id| matcher.matches(index, id as u32, &mut scratch, cancel))
+                            .count(),
+                        Some(bits) => (start..end)
+                            .filter(|&id| {
+                                (bits[id / 64] >> (id % 64)) & 1 != 0
+                                    && matcher.matches(index, id as u32, &mut scratch, cancel)
+                            })
+                            .count(),
+                    };
+                }
+                local
+            })
+            .sum()
+    } else if let Some((anchor_finder, case_sensitive, skip_idx)) = matcher.arena_anchor() {
+        // Contiguous arena SIMD scan: runs memmem across entire 4096-entry
+        // chunks at full AVX2/NEON bandwidth instead of restarting per name.
+        let n = index.len();
+        let name_off = index.name_offsets();
+        let name_len = index.name_lengths();
+        let arena = if case_sensitive {
+            index.raw_arena()
+        } else {
+            index.folded_arena()
+        };
+        let needle_len = anchor_finder.needle().len();
+        (0..n.div_ceil(BLOCK_SIZE))
+            .into_par_iter()
+            .map(|chunk| {
+                if cancel.is_cancelled() {
+                    return 0usize;
+                }
+                let start = chunk * BLOCK_SIZE;
+                let end = (start + BLOCK_SIZE).min(n);
+                let byte_start = name_off[start] as usize;
+                let byte_end = if end == n {
+                    arena.len()
+                } else {
+                    name_off[end] as usize
                 };
-            }
-            total
-        })
-        .sum();
+                let slice = &arena[byte_start..byte_end];
+                let mut scratch = Scratch::default();
+                let mut local = 0usize;
+                let mut id = start;
+                let mut pos = 0usize;
+                let mut steps = 0usize;
+                while pos < slice.len() {
+                    if steps.is_multiple_of(CANCEL_INTERVAL) && cancel.is_cancelled() {
+                        break;
+                    }
+                    steps += 1;
+                    let Some(found) = anchor_finder.find(&slice[pos..]) else {
+                        break;
+                    };
+                    let rel = pos + found;
+                    while id + 1 < end && (name_off[id + 1] as usize - byte_start) <= rel {
+                        id += 1;
+                    }
+                    let entry_start = name_off[id] as usize - byte_start;
+                    let entry_end = entry_start + name_len[id] as usize;
+                    // Both an interior hit (already matched `id`) and a
+                    // cross-boundary match (no valid hit can start later inside
+                    // `id`) advance directly to the first byte of `id + 1`.
+                    pos = entry_end;
+                    if rel + needle_len <= entry_end {
+                        let ok_allow =
+                            allowed.is_none_or(|bits| (bits[id / 64] >> (id % 64)) & 1 != 0);
+                        if ok_allow
+                            && matcher.matches_after_anchor(
+                                index,
+                                id as u32,
+                                skip_idx,
+                                &mut scratch,
+                                cancel,
+                            )
+                        {
+                            local += 1;
+                        }
+                    }
+                }
+                local
+            })
+            .sum()
+    } else {
+        (0..index.len().div_ceil(BLOCK_SIZE))
+            .into_par_iter()
+            .map(|chunk| {
+                let mut scratch = Scratch::default();
+                let start = chunk * BLOCK_SIZE;
+                let end = (start + BLOCK_SIZE).min(index.len());
+                let mut total = 0;
+                for start in (start..end).step_by(CANCEL_INTERVAL) {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let range = start..(start + CANCEL_INTERVAL).min(end);
+                    total += match allowed {
+                        None => range
+                            .filter(|&id| matcher.matches(index, id as u32, &mut scratch, cancel))
+                            .count(),
+                        Some(bits) => range
+                            .filter(|&id| {
+                                bits[id / 64] >> (id % 64) & 1 != 0
+                                    && matcher.matches(index, id as u32, &mut scratch, cancel)
+                            })
+                            .count(),
+                    };
+                }
+                total
+            })
+            .sum()
+    };
     if let Some(t) = scan_started {
         timings.scan = t.elapsed();
     }

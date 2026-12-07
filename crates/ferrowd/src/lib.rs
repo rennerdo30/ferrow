@@ -126,6 +126,7 @@ pub struct SnapshotStore {
 
 impl SnapshotStore {
     pub fn new(snapshot: Snapshot) -> SnapshotStore {
+        snapshot.index.warm_trigrams_background();
         SnapshotStore {
             inner: Arc::new(arc_swap::ArcSwap::from_pointee(snapshot)),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -174,6 +175,7 @@ impl SnapshotStore {
     }
 
     fn publish(&self, snapshot: Snapshot, retire: impl FnOnce(Arc<Snapshot>)) {
+        snapshot.index.warm_trigrams_background();
         // swap returns the old Arc: reclamation happens after publication,
         // without holding a reader/writer or application publication lock.
         let old = self.inner.swap(Arc::new(snapshot));
