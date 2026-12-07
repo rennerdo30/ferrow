@@ -137,6 +137,7 @@ impl ColumnId {
     pub fn sort_key(self) -> Option<SortChoice> {
         match self {
             ColumnId::Name => Some(SortChoice::Name),
+            ColumnId::Folder => Some(SortChoice::Folder),
             ColumnId::Size => Some(SortChoice::Size),
             ColumnId::Modified => Some(SortChoice::Modified),
             ColumnId::Created => Some(SortChoice::Created),
@@ -177,6 +178,7 @@ pub fn default_columns() -> Vec<ColumnConfig> {
 pub enum SortChoice {
     #[default]
     Name,
+    Folder,
     Size,
     Modified,
     Created,
@@ -188,6 +190,7 @@ impl SortChoice {
         use ferrow_query::SortKey;
         match self {
             SortChoice::Name => SortKey::Name,
+            SortChoice::Folder => SortKey::Folder,
             SortChoice::Size => SortKey::Size,
             SortChoice::Modified => SortKey::Modified,
             SortChoice::Created => SortKey::Created,
@@ -198,6 +201,7 @@ impl SortChoice {
     pub fn label(self) -> &'static str {
         match self {
             SortChoice::Name => "name",
+            SortChoice::Folder => "folder",
             SortChoice::Size => "size",
             SortChoice::Modified => "date modified",
             SortChoice::Created => "date created",

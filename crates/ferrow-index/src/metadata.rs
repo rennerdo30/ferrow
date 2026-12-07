@@ -56,6 +56,7 @@ pub struct EntryMetadata {
 pub enum SortKey {
     #[default]
     Name,
+    Folder,
     Size,
     Modified,
     Created,
@@ -189,6 +190,9 @@ trait Value: Copy + Default + Ord + Send + Sync + 'static {
     const MAX: u64;
     fn pack(self) -> (u64, Option<Self>);
     fn unpack(value: u64) -> Self;
+    fn is_negative(self) -> bool {
+        false
+    }
     fn write(self, out: &mut Vec<u8>);
     fn read(bytes: &[u8]) -> Self;
 }
@@ -232,6 +236,9 @@ impl Value for i64 {
     }
     fn unpack(value: u64) -> Self {
         value as i64 * 10_000_000
+    }
+    fn is_negative(self) -> bool {
+        self < 0
     }
 }
 impl Value for u32 {
@@ -700,6 +707,121 @@ impl MetadataFill {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct KeyId32 {
+    key: u32,
+    id: u32,
+}
+// SAFETY: `repr(C)`, plain integers only, no padding (4 + 4 bytes).
+unsafe impl crate::store::Plain for KeyId32 {}
+const _: () = assert!(size_of::<KeyId32>() == 8);
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct KeyId64 {
+    key: u64,
+    id: u32,
+    _pad: u32,
+}
+// SAFETY: `repr(C)`, plain integers only, no padding (8 + 4 + 4 bytes).
+unsafe impl crate::store::Plain for KeyId64 {}
+const _: () = assert!(size_of::<KeyId64>() == 16);
+
+trait RadixPair: crate::store::Plain + Default {
+    const PASSES: usize;
+    fn make(key: u64, id: u32) -> Self;
+    fn key(self) -> u64;
+    fn id(self) -> u32;
+    fn with_id(self, id: u32) -> Self;
+    #[inline]
+    fn byte(self, pass: usize) -> usize {
+        ((self.key() >> (pass * 8)) & 0xFF) as usize
+    }
+}
+
+impl RadixPair for KeyId32 {
+    const PASSES: usize = 4;
+    #[inline]
+    fn make(key: u64, id: u32) -> Self {
+        Self {
+            key: key as u32,
+            id,
+        }
+    }
+    #[inline]
+    fn key(self) -> u64 {
+        u64::from(self.key)
+    }
+    #[inline]
+    fn id(self) -> u32 {
+        self.id
+    }
+    #[inline]
+    fn with_id(self, id: u32) -> Self {
+        Self { key: self.key, id }
+    }
+}
+
+impl RadixPair for KeyId64 {
+    const PASSES: usize = 5;
+    #[inline]
+    fn make(key: u64, id: u32) -> Self {
+        Self { key, id, _pad: 0 }
+    }
+    #[inline]
+    fn key(self) -> u64 {
+        self.key
+    }
+    #[inline]
+    fn id(self) -> u32 {
+        self.id
+    }
+    #[inline]
+    fn with_id(self, id: u32) -> Self {
+        Self {
+            key: self.key,
+            id,
+            _pad: 0,
+        }
+    }
+}
+
+/// Disjoint-slice writer handle for parallel radix scatter passes.
+#[derive(Clone, Copy)]
+struct DisjointPtr<T>(*mut T);
+// SAFETY: callers only hand out non-overlapping index intervals per worker.
+unsafe impl<T: Send> Send for DisjointPtr<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for DisjointPtr<T> {}
+impl<T: Copy> DisjointPtr<T> {
+    /// # Safety
+    /// `idx` must be in-bounds of the backing slice and exclusively owned by
+    /// the calling worker (disjoint from every other concurrent writer).
+    #[inline]
+    unsafe fn write(self, idx: usize, val: T) {
+        unsafe { self.0.add(idx).write(val) };
+    }
+}
+
+const RADIX_ID_MASK: u32 = (1 << 30) - 1;
+const RADIX_TAG_MASK: u32 = 3 << 30;
+const RADIX_TAG_NORMAL: u32 = 0;
+const RADIX_TAG_NEG: u32 = 1 << 30;
+const RADIX_TAG_POS: u32 = 2 << 30;
+const RADIX_TAG_UNK: u32 = 3 << 30;
+const RADIX_PARALLEL_MIN: usize = 65_536;
+
+fn sort_worker_count(n: usize) -> usize {
+    if n < RADIX_PARALLEL_MIN {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .clamp(1, 4)
+    }
+}
+
 fn take<'a>(data: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8], LoadError> {
     let end = at
         .checked_add(n)
@@ -846,6 +968,436 @@ impl<T: Value> Column<T> {
     ) -> SortStatus {
         self.request_for(names, None, before)
     }
+    fn build_order(
+        &self,
+        names: &[u32],
+        dir: Option<&std::path::Path>,
+    ) -> Result<PackedIds, PreparationCancelled> {
+        let n = names.len();
+        if n <= PREPARE_INTERVAL || n >= (1 << 30) {
+            let mut ids_buf = crate::store::Scratch::<u32>::zeroed(n, dir);
+            let ids = ids_buf.as_mut_slice();
+            for (i, chunk) in names.chunks(PREPARE_INTERVAL).enumerate() {
+                self.check_live()?;
+                let at = i * PREPARE_INTERVAL;
+                ids[at..at + chunk.len()].copy_from_slice(chunk);
+            }
+            self.check_live()?;
+            let mut scratch = crate::store::Scratch::<u32>::zeroed(
+                if ids.len() > PREPARE_INTERVAL {
+                    ids.len() / 2
+                } else {
+                    0
+                },
+                dir,
+            );
+            self.sort_ids(ids, scratch.as_mut_slice(), &mut || self.check_live())?;
+            drop(scratch);
+            self.check_live()?;
+            let known = ids.partition_point(|&id| self.get(id).is_some());
+            return PackedIds::from_ids(
+                ids,
+                known,
+                |i| i == 0 || self.cmp(ids[i - 1], ids[i]) != Ordering::Equal,
+                || self.check_live(),
+                dir,
+            );
+        }
+        if T::WIDTH <= 4 {
+            self.build_order_radix::<KeyId32>(names, dir)
+        } else {
+            self.build_order_radix::<KeyId64>(names, dir)
+        }
+    }
+
+    /// Parallel, stable, cancellable LSD radix sort over packed unsigned keys,
+    /// keeping temporary buffers in file-backed `Scratch` maps (0 per-entry
+    /// private heap) while preserving exact name-order tie-breaking and
+    /// signed/large overflows.
+    fn build_order_radix<P: RadixPair>(
+        &self,
+        names: &[u32],
+        dir: Option<&std::path::Path>,
+    ) -> Result<PackedIds, PreparationCancelled> {
+        let n = names.len();
+        let workers = sort_worker_count(n);
+        let chunk = n.div_ceil(workers);
+        let mut buf_a = crate::store::Scratch::<P>::zeroed(n, dir);
+        let mut buf_b = crate::store::Scratch::<P>::zeroed(n, dir);
+        let aborted = AtomicBool::new(false);
+        let has_overflows = !self.overflow_ids.is_empty();
+
+        // Pass 1: gather (key, tagged_id) once per entry, classify into
+        // neg/normal/pos/unknown, and build per-worker byte histograms.
+        let mut worker_counts = vec![[0usize; 4]; workers];
+        let mut worker_hists = vec![vec![[0usize; 256]; P::PASSES]; workers];
+        let mut worker_minmax = vec![(0u64, u64::MAX); workers];
+        {
+            let a_slice = buf_a.as_mut_slice();
+            std::thread::scope(|s| {
+                let mut a_rest = a_slice;
+                for (w, ((counts, hists), minmax)) in worker_counts
+                    .iter_mut()
+                    .zip(worker_hists.iter_mut())
+                    .zip(worker_minmax.iter_mut())
+                    .enumerate()
+                {
+                    let start = (w * chunk).min(n);
+                    let end = (start + chunk).min(n);
+                    let len = end - start;
+                    let (a_chunk, tail) = a_rest.split_at_mut(len);
+                    a_rest = tail;
+                    let name_chunk = &names[start..end];
+                    let aborted = &aborted;
+                    let mut work = move || {
+                        let (mut or_k, mut and_k) = (0u64, u64::MAX);
+                        for (i, (&id, slot)) in
+                            name_chunk.iter().zip(a_chunk.iter_mut()).enumerate()
+                        {
+                            if i.is_multiple_of(PREPARE_INTERVAL)
+                                && (aborted.load(AtomicOrdering::Relaxed)
+                                    || self.check_live().is_err())
+                            {
+                                aborted.store(true, AtomicOrdering::Relaxed);
+                                return;
+                            }
+                            let idx = id as usize;
+                            if self.valid[idx / 8] & (1 << (idx % 8)) == 0 {
+                                *slot = P::make(0, id | RADIX_TAG_UNK);
+                                counts[3] += 1;
+                                continue;
+                            }
+                            let code = self.code(idx);
+                            if has_overflows
+                                && code == T::MAX
+                                && let Ok(ov) = self.overflow_ids.binary_search(&id)
+                            {
+                                if self.overflow_values[ov].is_negative() {
+                                    *slot = P::make(0, id | RADIX_TAG_NEG);
+                                    counts[0] += 1;
+                                } else {
+                                    *slot = P::make(0, id | RADIX_TAG_POS);
+                                    counts[2] += 1;
+                                }
+                                continue;
+                            }
+                            let pair = P::make(code, id | RADIX_TAG_NORMAL);
+                            *slot = pair;
+                            counts[1] += 1;
+                            or_k |= code;
+                            and_k &= code;
+                            for (p, hist) in hists.iter_mut().enumerate() {
+                                hist[pair.byte(p)] += 1;
+                            }
+                        }
+                        *minmax = (or_k, and_k);
+                    };
+                    if workers == 1 {
+                        work();
+                    } else {
+                        s.spawn(work);
+                    }
+                }
+            });
+        }
+        if aborted.load(AtomicOrdering::Relaxed) || self.check_live().is_err() {
+            return Err(PreparationCancelled);
+        }
+
+        let mut total_neg = 0usize;
+        let mut total_norm = 0usize;
+        let mut total_pos = 0usize;
+        let mut or_all = 0u64;
+        let mut and_all = u64::MAX;
+        for (c, &(o, a)) in worker_counts.iter().zip(&worker_minmax) {
+            total_neg += c[0];
+            total_norm += c[1];
+            total_pos += c[2];
+            if c[1] > 0 {
+                or_all |= o;
+                and_all &= a;
+            }
+        }
+        let neg_end = total_neg;
+        let norm_end = neg_end + total_norm;
+        let known = norm_end + total_pos;
+
+        let diff = if total_norm > 1 { or_all ^ and_all } else { 0 };
+        let mut active_passes = Vec::with_capacity(P::PASSES);
+        for p in 0..P::PASSES {
+            if (diff >> (p * 8)) & 0xFF != 0 {
+                active_passes.push(p);
+            }
+        }
+
+        // Compute per-worker write cursors for Pass 2: partition [neg | norm | pos | unk]
+        // and simultaneously perform active_passes[0] (if any) on norm.
+        let first_pass = active_passes.first().copied();
+        let mut neg_off = vec![0usize; workers];
+        let mut pos_off = vec![0usize; workers];
+        let mut unk_off = vec![0usize; workers];
+        let mut norm_off = vec![0usize; workers];
+        let mut norm_bucket_off = vec![[0usize; 256]; workers];
+        {
+            let (mut cn, mut cm, mut cp, mut cu) = (0, neg_end, norm_end, known);
+            for w in 0..workers {
+                neg_off[w] = cn;
+                norm_off[w] = cm;
+                pos_off[w] = cp;
+                unk_off[w] = cu;
+                cn += worker_counts[w][0];
+                cm += worker_counts[w][1];
+                cp += worker_counts[w][2];
+                cu += worker_counts[w][3];
+            }
+            if let Some(p0) = first_pass {
+                let mut cur = neg_end;
+                for b in 0..256 {
+                    for w in 0..workers {
+                        norm_bucket_off[w][b] = cur;
+                        cur += worker_hists[w][p0][b];
+                    }
+                }
+            }
+        }
+        drop(worker_hists);
+
+        // Pass 2: partition buf_a -> buf_b (stripping tags) + first radix pass on norm.
+        {
+            let a_slice: &[P] = &buf_a;
+            let b_ptr = DisjointPtr(buf_b.as_mut_slice().as_mut_ptr());
+            std::thread::scope(|s| {
+                for w in 0..workers {
+                    let start = (w * chunk).min(n);
+                    let end = (start + chunk).min(n);
+                    let src = &a_slice[start..end];
+                    let mut cn = neg_off[w];
+                    let mut cm = norm_off[w];
+                    let mut cp = pos_off[w];
+                    let mut cu = unk_off[w];
+                    let mut buckets = norm_bucket_off[w];
+                    let aborted = &aborted;
+                    let mut work = move || {
+                        for (i, &pair) in src.iter().enumerate() {
+                            if i.is_multiple_of(PREPARE_INTERVAL)
+                                && (aborted.load(AtomicOrdering::Relaxed)
+                                    || self.check_live().is_err())
+                            {
+                                aborted.store(true, AtomicOrdering::Relaxed);
+                                return;
+                            }
+                            let raw_id = pair.id() & RADIX_ID_MASK;
+                            let clean = pair.with_id(raw_id);
+                            let dst_idx = match pair.id() & RADIX_TAG_MASK {
+                                RADIX_TAG_NORMAL => {
+                                    if let Some(p0) = first_pass {
+                                        let b = clean.byte(p0);
+                                        let at = buckets[b];
+                                        buckets[b] = at + 1;
+                                        at
+                                    } else {
+                                        let at = cm;
+                                        cm += 1;
+                                        at
+                                    }
+                                }
+                                RADIX_TAG_NEG => {
+                                    let at = cn;
+                                    cn += 1;
+                                    at
+                                }
+                                RADIX_TAG_POS => {
+                                    let at = cp;
+                                    cp += 1;
+                                    at
+                                }
+                                _ => {
+                                    let at = cu;
+                                    cu += 1;
+                                    at
+                                }
+                            };
+                            // SAFETY: each worker's partition and per-bucket ranges
+                            // are mutually disjoint prefix sums covering 0..n.
+                            unsafe { b_ptr.write(dst_idx, clean) };
+                        }
+                    };
+                    if workers == 1 {
+                        work();
+                    } else {
+                        s.spawn(work);
+                    }
+                }
+            });
+        }
+        if aborted.load(AtomicOrdering::Relaxed) || self.check_live().is_err() {
+            return Err(PreparationCancelled);
+        }
+
+        // Tiny overflow regions (usually empty): stable comparison sort in place.
+        if total_neg > 1 {
+            buf_b.as_mut_slice()[..neg_end].sort_by(|a, b| self.cmp(a.id(), b.id()));
+        }
+        if total_pos > 1 {
+            buf_b.as_mut_slice()[norm_end..known].sort_by(|a, b| self.cmp(a.id(), b.id()));
+        }
+
+        // Remaining radix passes over ONLY the normal range [neg_end..norm_end].
+        let mut norm_in_a = false;
+        for &pass in active_passes.iter().skip(1) {
+            let (src_norm, dst_norm) = if norm_in_a {
+                (
+                    &buf_a[neg_end..norm_end],
+                    &mut buf_b.as_mut_slice()[neg_end..norm_end],
+                )
+            } else {
+                (
+                    &buf_b[neg_end..norm_end],
+                    &mut buf_a.as_mut_slice()[neg_end..norm_end],
+                )
+            };
+            let m = src_norm.len();
+            let p_workers = sort_worker_count(m);
+            let p_chunk = m.div_ceil(p_workers);
+            let mut hists = vec![[0usize; 256]; p_workers];
+            std::thread::scope(|s| {
+                for (w, hist) in hists.iter_mut().enumerate() {
+                    let start = (w * p_chunk).min(m);
+                    let end = (start + p_chunk).min(m);
+                    let slice = &src_norm[start..end];
+                    let aborted = &aborted;
+                    let mut work = move || {
+                        for (i, &pair) in slice.iter().enumerate() {
+                            if i.is_multiple_of(PREPARE_INTERVAL)
+                                && (aborted.load(AtomicOrdering::Relaxed)
+                                    || self.check_live().is_err())
+                            {
+                                aborted.store(true, AtomicOrdering::Relaxed);
+                                return;
+                            }
+                            hist[pair.byte(pass)] += 1;
+                        }
+                    };
+                    if p_workers == 1 {
+                        work();
+                    } else {
+                        s.spawn(work);
+                    }
+                }
+            });
+            if aborted.load(AtomicOrdering::Relaxed) || self.check_live().is_err() {
+                return Err(PreparationCancelled);
+            }
+            let mut offsets = vec![[0usize; 256]; p_workers];
+            let mut cur = 0usize;
+            for b in 0..256 {
+                for w in 0..p_workers {
+                    offsets[w][b] = cur;
+                    cur += hists[w][b];
+                }
+            }
+            let dst_ptr = DisjointPtr(dst_norm.as_mut_ptr());
+            std::thread::scope(|s| {
+                for (w, mut buckets) in offsets.into_iter().enumerate() {
+                    let start = (w * p_chunk).min(m);
+                    let end = (start + p_chunk).min(m);
+                    let slice = &src_norm[start..end];
+                    let aborted = &aborted;
+                    let mut work = move || {
+                        for (i, &pair) in slice.iter().enumerate() {
+                            if i.is_multiple_of(PREPARE_INTERVAL)
+                                && (aborted.load(AtomicOrdering::Relaxed)
+                                    || self.check_live().is_err())
+                            {
+                                aborted.store(true, AtomicOrdering::Relaxed);
+                                return;
+                            }
+                            let b = pair.byte(pass);
+                            let at = buckets[b];
+                            buckets[b] = at + 1;
+                            // SAFETY: each worker writes strictly to its own
+                            // disjoint prefix-sum bucket subranges of dst_norm.
+                            unsafe { dst_ptr.write(at, pair) };
+                        }
+                    };
+                    if p_workers == 1 {
+                        work();
+                    } else {
+                        s.spawn(work);
+                    }
+                }
+            });
+            if aborted.load(AtomicOrdering::Relaxed) || self.check_live().is_err() {
+                return Err(PreparationCancelled);
+            }
+            norm_in_a = !norm_in_a;
+        }
+
+        // Final pass: pack PackedIds in parallel with exact group-start bits.
+        let width = PackedIds::width(n);
+        let flag = 1u64 << (width * 8 - 1);
+        let mut out = crate::store::Scratch::<u8>::zeroed(n * width, dir);
+        {
+            let a_slice: &[P] = &buf_a;
+            let b_slice: &[P] = &buf_b;
+            let entry_at = |i: usize| -> P {
+                if norm_in_a && i >= neg_end && i < norm_end {
+                    a_slice[i]
+                } else {
+                    b_slice[i]
+                }
+            };
+            let out_slice = out.as_mut_slice();
+            std::thread::scope(|s| {
+                let mut rest = out_slice;
+                for w in 0..workers {
+                    let start = (w * chunk).min(n);
+                    let end = (start + chunk).min(n);
+                    let (dst, tail) = rest.split_at_mut((end - start) * width);
+                    rest = tail;
+                    let aborted = &aborted;
+                    let mut work = move || {
+                        for (local, i) in (start..end).enumerate() {
+                            if local.is_multiple_of(PREPARE_INTERVAL)
+                                && (aborted.load(AtomicOrdering::Relaxed)
+                                    || self.check_live().is_err())
+                            {
+                                aborted.store(true, AtomicOrdering::Relaxed);
+                                return;
+                            }
+                            let cur = entry_at(i);
+                            let is_start = if i == 0 {
+                                true
+                            } else if i > neg_end && i < norm_end {
+                                entry_at(i - 1).key() != cur.key()
+                            } else if i > known {
+                                false
+                            } else {
+                                self.cmp(entry_at(i - 1).id(), cur.id()) != Ordering::Equal
+                            };
+                            let code = u64::from(cur.id()) | if is_start { flag } else { 0 };
+                            dst[local * width..(local + 1) * width]
+                                .copy_from_slice(&code.to_le_bytes()[..width]);
+                        }
+                    };
+                    if workers == 1 {
+                        work();
+                    } else {
+                        s.spawn(work);
+                    }
+                }
+            });
+        }
+        if aborted.load(AtomicOrdering::Relaxed) || self.check_live().is_err() {
+            return Err(PreparationCancelled);
+        }
+        Ok(PackedIds {
+            bytes: out.freeze(),
+            width,
+            known,
+        })
+    }
+
     fn request_for(
         self: &Arc<Self>,
         names: Arc<Col<u32>>,
@@ -897,43 +1449,8 @@ impl<T: Value> Column<T> {
                                 before();
                             }
                             column.check_live()?;
-                            // The ids, the merge scratch and the order are
-                            // temporary files beside the index when it was
-                            // read from one (file cache, not private memory:
-                            // 4 to 10 bytes per entry each).
                             let dir = column.scratch.get().map(std::path::PathBuf::as_path);
-                            let mut ids_buf =
-                                crate::store::Scratch::<u32>::zeroed(names.len(), dir);
-                            let ids = ids_buf.as_mut_slice();
-                            for (i, chunk) in names.chunks(PREPARE_INTERVAL).enumerate() {
-                                column.check_live()?;
-                                let at = i * PREPARE_INTERVAL;
-                                ids[at..at + chunk.len()].copy_from_slice(chunk);
-                            }
-                            column.check_live()?;
-                            // Stable input name order preserves ties. This dedicated
-                            // thread never occupies or waits for the query Rayon pool.
-                            let mut scratch = crate::store::Scratch::<u32>::zeroed(
-                                if ids.len() > PREPARE_INTERVAL {
-                                    ids.len() / 2
-                                } else {
-                                    0
-                                },
-                                dir,
-                            );
-                            column.sort_ids(ids, scratch.as_mut_slice(), &mut || {
-                                column.check_live()
-                            })?;
-                            drop(scratch);
-                            column.check_live()?;
-                            let known = ids.partition_point(|&id| column.get(id).is_some());
-                            let order = PackedIds::from_ids(
-                                ids,
-                                known,
-                                |i| i == 0 || column.cmp(ids[i - 1], ids[i]) != Ordering::Equal,
-                                || column.check_live(),
-                                dir,
-                            )?;
+                            let order = column.build_order(&names, dir)?;
                             column.check_live()?;
                             let _ = column.order.set(order);
                             Ok::<_, PreparationCancelled>(())
@@ -1107,6 +1624,394 @@ impl<T: Value> Column<T> {
         Ok(Arc::new(c))
     }
 }
+#[derive(Debug)]
+struct FolderSortData {
+    ids: PackedIds,
+    /// Strictly increasing start index of every non-empty folder group in `ids`.
+    group_starts: Col<u32>,
+}
+
+/// Lazy, cancellable folder-path sort order stored directly on [`crate::Index`].
+#[derive(Debug)]
+pub(crate) struct FolderOrder {
+    order: OnceLock<FolderSortData>,
+    signal: Arc<Signal>,
+    scratch: OnceLock<std::path::PathBuf>,
+}
+
+impl Default for FolderOrder {
+    fn default() -> Self {
+        Self {
+            order: OnceLock::new(),
+            signal: Arc::default(),
+            scratch: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for FolderOrder {
+    fn drop(&mut self) {
+        self.signal.retired.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+impl FolderOrder {
+    pub(crate) fn retire(&self) {
+        self.signal.retired.store(true, AtomicOrdering::Relaxed);
+    }
+    pub(crate) fn set_scratch_dir(&self, dir: &std::path::Path) {
+        let _ = self.scratch.set(dir.to_path_buf());
+    }
+    pub(crate) fn ticket(&self) -> SortTicket {
+        SortTicket(self.signal.clone())
+    }
+    pub(crate) fn order(&self, descending: bool) -> Option<MetadataOrder<'_>> {
+        let data = self.order.get()?;
+        Some(MetadataOrder {
+            source: OrderSource::Folder {
+                group_starts: &data.group_starts,
+            },
+            ids: &data.ids,
+            descending,
+            known: data.ids.known,
+        })
+    }
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.order.get().map_or(0, |o| {
+            o.ids.bytes.heap_bytes() + o.group_starts.heap_bytes()
+        })
+    }
+    pub(crate) fn mapped_bytes(&self) -> usize {
+        self.order.get().map_or(0, |o| {
+            o.ids.bytes.mapped_bytes() + o.group_starts.mapped_bytes()
+        })
+    }
+    fn check_live(signal: &Signal) -> Result<(), PreparationCancelled> {
+        if signal.retired.load(AtomicOrdering::Relaxed)
+            || (!signal.pinned.load(AtomicOrdering::Relaxed)
+                && !signal
+                    .requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|cancel| !cancel.load(AtomicOrdering::Relaxed)))
+        {
+            return Err(PreparationCancelled);
+        }
+        Ok(())
+    }
+    pub(crate) fn request_for(
+        self: &Arc<Self>,
+        parent: Arc<Col<u32>>,
+        names: Arc<Col<u32>>,
+        cancel: Option<Arc<AtomicBool>>,
+        before: impl FnOnce() + Send + 'static,
+    ) -> SortStatus {
+        let status = self.signal.status();
+        if matches!(status, SortStatus::Ready | SortStatus::Failed) {
+            return status;
+        }
+        let mut requests = self
+            .signal
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let status = self.signal.status();
+        if !matches!(status, SortStatus::Unprepared | SortStatus::Pending)
+            || cancel
+                .as_ref()
+                .is_some_and(|c| c.load(AtomicOrdering::Relaxed))
+        {
+            return status;
+        }
+        if let Some(cancel) = cancel {
+            requests.retain(|c| !c.load(AtomicOrdering::Relaxed));
+            if !requests.iter().any(|c| Arc::ptr_eq(c, &cancel)) {
+                requests.push(cancel);
+            }
+        } else {
+            self.signal.pinned.store(true, AtomicOrdering::Relaxed);
+        }
+        if self
+            .signal
+            .state
+            .compare_exchange(0, 1, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_ok()
+        {
+            let folder = self.clone();
+            let launched = std::thread::Builder::new()
+                .name("ferrow-sort".into())
+                .spawn(move || {
+                    let signal = folder.signal.clone();
+                    let mut before = Some(before);
+                    loop {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if let Some(before) = before.take() {
+                                before();
+                            }
+                            Self::check_live(&folder.signal)?;
+                            let dir = folder.scratch.get().map(std::path::PathBuf::as_path);
+                            let data = build_folder_order(&parent, &names, dir, || {
+                                Self::check_live(&folder.signal)
+                            })?;
+                            Self::check_live(&folder.signal)?;
+                            let _ = folder.order.set(data);
+                            Ok::<_, PreparationCancelled>(())
+                        }));
+                        let state = match result {
+                            Ok(Ok(())) => 2,
+                            Ok(Err(_)) => 0,
+                            Err(_) => 3,
+                        };
+                        let mut requests =
+                            signal.requests.lock().unwrap_or_else(|e| e.into_inner());
+                        if state == 0
+                            && !folder.signal.retired.load(AtomicOrdering::Relaxed)
+                            && (folder.signal.pinned.load(AtomicOrdering::Relaxed)
+                                || requests.iter().any(|c| !c.load(AtomicOrdering::Relaxed)))
+                        {
+                            continue;
+                        }
+                        *requests = Vec::new();
+                        folder.signal.pinned.store(false, AtomicOrdering::Relaxed);
+                        drop(folder);
+                        drop(parent);
+                        drop(names);
+                        signal.finish(state);
+                        drop(requests);
+                        break;
+                    }
+                });
+            if launched.is_err() {
+                *requests = Vec::new();
+                self.signal.pinned.store(false, AtomicOrdering::Relaxed);
+                self.signal.finish(3);
+            }
+        }
+        self.signal.status()
+    }
+}
+
+/// Build the O(N) folder-path sort order (DFS pre-order over parent folders
+/// with children ordered by `names`, preserving exact name order inside each
+/// folder). All large buffers live in `Scratch` temporary files beside the index.
+fn build_folder_order(
+    parent: &[u32],
+    names: &[u32],
+    dir: Option<&std::path::Path>,
+    check: impl Fn() -> Result<(), PreparationCancelled>,
+) -> Result<FolderSortData, PreparationCancelled> {
+    let n = names.len();
+    if n == 0 {
+        return Ok(FolderSortData {
+            ids: PackedIds {
+                bytes: Col::default(),
+                width: PackedIds::width(0),
+                known: 0,
+            },
+            group_starts: Col::default(),
+        });
+    }
+    check()?;
+    // Step 1: mark every entry that appears as an ancestor of at least one entry.
+    let mut is_dir_buf = crate::store::Scratch::<u8>::zeroed(n.div_ceil(8), dir);
+    let is_dir = is_dir_buf.as_mut_slice();
+    for (i, &p) in parent.iter().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        let mut cur = p;
+        while cur != crate::ROOT_PARENT {
+            let idx = cur as usize;
+            let bit = 1u8 << (idx % 8);
+            if is_dir[idx / 8] & bit != 0 {
+                break;
+            }
+            is_dir[idx / 8] |= bit;
+            cur = parent[idx];
+        }
+    }
+
+    // Step 2: count directory nodes and child directories per parent.
+    let mut child_count_buf = crate::store::Scratch::<u32>::zeroed(n, dir);
+    let child_count = child_count_buf.as_mut_slice();
+    let mut num_dirs = 0usize;
+    let mut num_roots = 0usize;
+    for (i, &p) in parent.iter().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        if is_dir[i / 8] & (1u8 << (i % 8)) != 0 {
+            num_dirs += 1;
+            if p == crate::ROOT_PARENT {
+                num_roots += 1;
+            } else {
+                child_count[p as usize] += 1;
+            }
+        }
+    }
+
+    let mut child_off_buf = crate::store::Scratch::<u32>::zeroed(n, dir);
+    let child_off = child_off_buf.as_mut_slice();
+    let mut child_cur_buf = crate::store::Scratch::<u32>::zeroed(n, dir);
+    let child_cur = child_cur_buf.as_mut_slice();
+    let mut non_root_dirs = 0u32;
+    for i in 0..n {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        child_off[i] = non_root_dirs;
+        child_cur[i] = non_root_dirs;
+        non_root_dirs += child_count[i];
+    }
+
+    // Walk `names` (already in exact folded/raw name order) so every directory's
+    // child list is built in sorted name order without any string comparisons.
+    let mut root_dirs_buf = crate::store::Scratch::<u32>::zeroed(num_roots, dir);
+    let root_dirs = root_dirs_buf.as_mut_slice();
+    let mut child_dirs_buf = crate::store::Scratch::<u32>::zeroed(non_root_dirs as usize, dir);
+    let child_dirs = child_dirs_buf.as_mut_slice();
+    let mut root_cur = 0usize;
+    for (i, &id) in names.iter().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        let idx = id as usize;
+        if is_dir[idx / 8] & (1u8 << (idx % 8)) != 0 {
+            let p = parent[idx];
+            if p == crate::ROOT_PARENT {
+                root_dirs[root_cur] = id;
+                root_cur += 1;
+            } else {
+                let p_idx = p as usize;
+                let pos = child_cur[p_idx] as usize;
+                child_cur[p_idx] = (pos + 1) as u32;
+                child_dirs[pos] = id;
+            }
+        }
+    }
+    drop(child_cur_buf);
+    drop(is_dir_buf);
+
+    // Step 3: iterative DFS pre-order assigns dense folder ranks 1..=num_dirs
+    // (rank 0 is reserved for ROOT_PARENT, i.e. root entries with empty folder).
+    let mut dir_rank_buf = crate::store::Scratch::<u32>::zeroed(n, dir);
+    let dir_rank = dir_rank_buf.as_mut_slice();
+    let mut stack_buf = crate::store::Scratch::<u32>::zeroed(num_dirs, dir);
+    let stack = stack_buf.as_mut_slice();
+    let mut sp = 0usize;
+    for &r in root_dirs.iter().rev() {
+        stack[sp] = r;
+        sp += 1;
+    }
+    let mut next_rank = 1u32;
+    let mut steps = 0usize;
+    while sp > 0 {
+        if steps.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        steps += 1;
+        sp -= 1;
+        let d = stack[sp] as usize;
+        if dir_rank[d] != 0 {
+            continue;
+        }
+        dir_rank[d] = next_rank;
+        next_rank += 1;
+        let start = child_off[d] as usize;
+        let end = start + child_count[d] as usize;
+        for &c in child_dirs[start..end].iter().rev() {
+            stack[sp] = c;
+            sp += 1;
+        }
+    }
+    drop(stack_buf);
+    drop(child_dirs_buf);
+    drop(root_dirs_buf);
+    drop(child_off_buf);
+    drop(child_count_buf);
+
+    // Step 4: single O(N) stable counting sort of `names` by parent's folder rank.
+    let mut bucket_buf = crate::store::Scratch::<u32>::zeroed(num_dirs + 1, dir);
+    let buckets = bucket_buf.as_mut_slice();
+    for (i, &p) in parent.iter().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        let r = if p == crate::ROOT_PARENT {
+            0
+        } else {
+            dir_rank[p as usize] as usize
+        };
+        buckets[r] += 1;
+    }
+    let mut num_groups = 0usize;
+    for &c in buckets.iter() {
+        if c > 0 {
+            num_groups += 1;
+        }
+    }
+    let mut group_starts_buf = crate::store::Scratch::<u32>::zeroed(num_groups, dir);
+    let group_starts = group_starts_buf.as_mut_slice();
+    let mut running = 0u32;
+    let mut g = 0usize;
+    for slot in buckets.iter_mut() {
+        let count = *slot;
+        *slot = running;
+        if count > 0 {
+            group_starts[g] = running;
+            g += 1;
+            running += count;
+        }
+    }
+    let mut sorted_buf = crate::store::Scratch::<u32>::zeroed(n, dir);
+    let sorted = sorted_buf.as_mut_slice();
+    for (i, &id) in names.iter().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        let p = parent[id as usize];
+        let r = if p == crate::ROOT_PARENT {
+            0
+        } else {
+            dir_rank[p as usize] as usize
+        };
+        let pos = buckets[r] as usize;
+        buckets[r] = (pos + 1) as u32;
+        sorted[pos] = id;
+    }
+    drop(bucket_buf);
+    drop(dir_rank_buf);
+
+    // Step 5: pack `sorted` into PackedIds with exact group-start bits.
+    let width = PackedIds::width(n);
+    let flag = 1u64 << (width * 8 - 1);
+    let mut out = crate::store::Scratch::<u8>::zeroed(n * width, dir);
+    let out_bytes = out.as_mut_slice();
+    let mut g_idx = 0usize;
+    for (i, &id) in sorted.iter().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
+        let is_start = g_idx < group_starts.len() && group_starts[g_idx] as usize == i;
+        if is_start {
+            g_idx += 1;
+        }
+        let code = u64::from(id) | if is_start { flag } else { 0 };
+        out_bytes[i * width..(i + 1) * width].copy_from_slice(&code.to_le_bytes()[..width]);
+    }
+    drop(sorted_buf);
+
+    Ok(FolderSortData {
+        ids: PackedIds {
+            bytes: out.freeze(),
+            width,
+            known: n,
+        },
+        group_starts: group_starts_buf.freeze(),
+    })
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct MetadataColumns {
     size: Option<Arc<Column<u64>>>,
@@ -1138,7 +2043,7 @@ impl MetadataColumns {
         hook: Arc<dyn Fn() + Send + Sync>,
     ) -> SortStatus {
         match key {
-            SortKey::Name => SortStatus::Ready,
+            SortKey::Name | SortKey::Folder => SortStatus::Ready,
             SortKey::Size => self.size.as_ref().map_or(SortStatus::Unavailable, |c| {
                 c.request_using(names, move || hook())
             }),
@@ -1164,7 +2069,7 @@ impl MetadataColumns {
         start: impl FnOnce() + Send + 'static,
     ) -> SortStatus {
         match key {
-            SortKey::Name => SortStatus::Ready,
+            SortKey::Name | SortKey::Folder => SortStatus::Ready,
             SortKey::Size => self.size.as_ref().map_or(SortStatus::Unavailable, |c| {
                 c.request_for(names, None, start)
             }),
@@ -1230,7 +2135,7 @@ impl MetadataColumns {
         cancel: Option<Arc<AtomicBool>>,
     ) -> SortStatus {
         match key {
-            SortKey::Name => SortStatus::Ready,
+            SortKey::Name | SortKey::Folder => SortStatus::Ready,
             SortKey::Size => self.size.as_ref().map_or(SortStatus::Unavailable, |c| {
                 c.request_for(names, cancel, || {})
             }),
@@ -1288,9 +2193,8 @@ impl MetadataColumns {
             _ => None,
         }?;
         let result = MetadataOrder {
-            columns: self,
+            source: OrderSource::Column { columns: self, key },
             ids,
-            key,
             descending,
             known: ids.known,
         };
@@ -1395,12 +2299,22 @@ impl MetadataColumns {
         })
     }
 }
+#[derive(Clone, Copy)]
+enum OrderSource<'a> {
+    Column {
+        columns: &'a MetadataColumns,
+        key: SortKey,
+    },
+    Folder {
+        group_starts: &'a [u32],
+    },
+}
+
 /// Prepared ids with a direction-aware range iterator. No allocation or waiting.
 #[derive(Clone, Copy)]
 pub struct MetadataOrder<'a> {
-    columns: &'a MetadataColumns,
+    source: OrderSource<'a>,
     ids: &'a PackedIds,
-    key: SortKey,
     descending: bool,
     known: usize,
 }
@@ -1436,26 +2350,41 @@ impl MetadataOrder<'_> {
             } else {
                 if group_pos == group_end {
                     let mirrored = self.known - 1 - virtual_pos;
-                    // The spare high bit marks value-group starts. Singleton
-                    // and two-row groups need no random metadata reads.
-                    let start = if self.ids.group_start(mirrored) {
-                        mirrored
-                    } else if mirrored > 0 && self.ids.group_start(mirrored - 1) {
-                        mirrored - 1
-                    } else {
-                        let value = self.columns.value(self.key, self.ids.get(mirrored));
-                        self.bound(0, mirrored, |id| self.columns.value(self.key, id) < value)
-                    };
-                    group_end = if mirrored + 1 == self.known || self.ids.group_start(mirrored + 1)
-                    {
-                        mirrored + 1
-                    } else if mirrored + 2 == self.known || self.ids.group_start(mirrored + 2) {
-                        mirrored + 2
-                    } else {
-                        let value = self.columns.value(self.key, self.ids.get(mirrored));
-                        self.bound(mirrored + 1, self.known, |id| {
-                            self.columns.value(self.key, id) <= value
-                        })
+                    let start = match self.source {
+                        OrderSource::Folder { group_starts } => {
+                            let g = group_starts
+                                .partition_point(|&s| (s as usize) <= mirrored)
+                                .saturating_sub(1);
+                            group_end = group_starts.get(g + 1).map_or(self.known, |&s| s as usize);
+                            group_starts[g] as usize
+                        }
+                        OrderSource::Column { columns, key } => {
+                            // The spare high bit marks value-group starts. Singleton
+                            // and two-row groups need no random metadata reads.
+                            let start = if self.ids.group_start(mirrored) {
+                                mirrored
+                            } else if mirrored > 0 && self.ids.group_start(mirrored - 1) {
+                                mirrored - 1
+                            } else {
+                                let value = columns.value(key, self.ids.get(mirrored));
+                                self.bound(0, mirrored, |id| columns.value(key, id) < value)
+                            };
+                            group_end = if mirrored + 1 == self.known
+                                || self.ids.group_start(mirrored + 1)
+                            {
+                                mirrored + 1
+                            } else if mirrored + 2 == self.known
+                                || self.ids.group_start(mirrored + 2)
+                            {
+                                mirrored + 2
+                            } else {
+                                let value = columns.value(key, self.ids.get(mirrored));
+                                self.bound(mirrored + 1, self.known, |id| {
+                                    columns.value(key, id) <= value
+                                })
+                            };
+                            start
+                        }
                     };
                     group_pos = start + virtual_pos - (self.known - group_end);
                 }

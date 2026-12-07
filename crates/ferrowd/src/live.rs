@@ -689,6 +689,7 @@ pub fn compact_and_publish(
 /// The metadata sort orders `index` has prepared.
 pub fn ready_sorts(index: &Index) -> Vec<SortKey> {
     [
+        SortKey::Folder,
         SortKey::Size,
         SortKey::Modified,
         SortKey::Created,

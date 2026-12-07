@@ -120,6 +120,7 @@ pub enum Sort {
     /// Index name order (folded name, then raw name, then id).
     #[default]
     Name,
+    Folder,
     Size,
     Modified,
     Created,
@@ -366,13 +367,7 @@ fn encode_kind(message: &Message, w: &mut Writer) -> Result<u8, ProtocolError> {
         }) => {
             w.str(text)?;
             w.u32(*limit);
-            w.u8(match sort {
-                Sort::Name => 0,
-                Sort::Size => 1,
-                Sort::Modified => 2,
-                Sort::Created => 3,
-                Sort::Accessed => 4,
-            });
+            w.u8(sort_code(*sort));
             w.u32(*flags);
             KIND_QUERY
         }
@@ -628,6 +623,7 @@ fn sort_code(sort: Sort) -> u8 {
         Sort::Modified => 2,
         Sort::Created => 3,
         Sort::Accessed => 4,
+        Sort::Folder => 5,
     }
 }
 
@@ -638,6 +634,7 @@ fn sort_from(code: u8) -> Result<Sort, ProtocolError> {
         2 => Sort::Modified,
         3 => Sort::Created,
         4 => Sort::Accessed,
+        5 => Sort::Folder,
         _ => return Err(ProtocolError::InvalidValue("sort")),
     })
 }
@@ -676,14 +673,7 @@ pub fn decode_payload(payload: &[u8]) -> Result<Envelope, ProtocolError> {
         KIND_QUERY => {
             let text = r.str()?;
             let limit = r.u32()?;
-            let sort = match r.u8()? {
-                0 => Sort::Name,
-                1 => Sort::Size,
-                2 => Sort::Modified,
-                3 => Sort::Created,
-                4 => Sort::Accessed,
-                _ => return Err(ProtocolError::InvalidValue("sort")),
-            };
+            let sort = sort_from(r.u8()?)?;
             let flags = r.u32()?;
             Message::Request(Request::Query {
                 text,

@@ -392,6 +392,16 @@ struct Worker<W: Fn()> {
     probing: Arc<AtomicBool>,
     /// Why the service is not in use, as last reported to the UI.
     gap: Option<ServiceGap>,
+    /// Cancels an active background poller waiting for a remote sort order.
+    remote_sort_cancel: Option<Arc<AtomicBool>>,
+}
+
+impl<W: Fn()> Drop for Worker<W> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.remote_sort_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl<W: Fn()> Worker<W> {
@@ -404,6 +414,13 @@ impl<W: Fn()> Worker<W> {
             commands: None,
             probing: Arc::new(AtomicBool::new(false)),
             gap: None,
+            remote_sort_cancel: None,
+        }
+    }
+
+    fn cancel_remote_sort_wait(&mut self) {
+        if let Some(cancel) = self.remote_sort_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -637,6 +654,7 @@ impl<W: Fn()> Worker<W> {
         };
         self.gap = None;
         self.remote = Some(Remote {
+            endpoint: endpoint.clone(),
             client,
             current: None,
         });
@@ -687,6 +705,7 @@ impl<W: Fn()> Worker<W> {
 
     /// The service stopped answering: continue with the app's own index.
     fn service_lost(&mut self, error: std::io::Error) {
+        self.cancel_remote_sort_wait();
         self.remote = None;
         self.gap = Some(ServiceGap::NotRunning);
         self.send(Event::ServiceLost {
@@ -699,6 +718,7 @@ impl<W: Fn()> Worker<W> {
     /// The service now refuses this account: the same state as a refused
     /// connect, with the app's own index in the meantime.
     fn service_revoked(&mut self, error: std::io::Error) {
+        self.cancel_remote_sort_wait();
         self.remote = None;
         self.send(Event::ServiceLost {
             error: error.to_string(),
@@ -709,6 +729,7 @@ impl<W: Fn()> Worker<W> {
     }
 
     fn remote_search(&mut self, generation: u64, text: &str, sort: SortKey, descending: bool) {
+        self.cancel_remote_sort_wait();
         let started = Instant::now();
         if let Err(e) = Query::parse(text) {
             self.send(Event::QueryError {
@@ -778,6 +799,9 @@ impl<W: Fn()> Worker<W> {
         if let Some(remote) = self.remote.as_mut() {
             remote.current = Some(query);
         }
+        if pending {
+            self.notify_when_remote_sorted(sort);
+        }
         self.send(Event::Results {
             generation,
             hits,
@@ -786,6 +810,45 @@ impl<W: Fn()> Worker<W> {
             sort_pending: pending,
             sort_unavailable: false,
         });
+    }
+
+    /// Wake the UI when the Ferrow service finishes preparing `sort`. Without
+    /// this, a quiet disk leaves `sort_pending` displayed indefinitely until
+    /// an unrelated live change or new keystroke arrives.
+    fn notify_when_remote_sorted(&mut self, sort: SortKey) {
+        let (Some(commands), Some(endpoint)) = (
+            self.commands.clone(),
+            self.remote.as_ref().map(|r| r.endpoint.clone()),
+        ) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.remote_sort_cancel = Some(cancel.clone());
+        let ipc_sort = remote_sort(sort);
+        let _ = std::thread::Builder::new()
+            .name("ferrow-remote-sort-wait".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                let Ok(mut client) = ferrow_ipc::Client::connect_deadline(&endpoint, deadline)
+                else {
+                    return;
+                };
+                client.clear_deadline();
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match client.page("", 0, 1, ipc_sort, false) {
+                        Ok((_, _, false)) => {
+                            let _ = commands.send(Command::Forward(Event::SortReady));
+                            return;
+                        }
+                        Ok((_, _, true)) => continue,
+                        Err(_) => return,
+                    }
+                }
+            });
     }
 
     fn remote_rows(&mut self, generation: u64, offset: usize) {
@@ -941,6 +1004,7 @@ impl<W: Fn()> Worker<W> {
 }
 
 struct Remote {
+    endpoint: ferrow_ipc::Endpoint,
     client: ferrow_ipc::Client<ferrow_ipc::Stream>,
     current: Option<RemoteQuery>,
 }
@@ -1054,6 +1118,7 @@ pub fn service_hits_for_test(
 fn remote_sort(sort: SortKey) -> ferrow_ipc::Sort {
     match sort {
         SortKey::Name => ferrow_ipc::Sort::Name,
+        SortKey::Folder => ferrow_ipc::Sort::Folder,
         SortKey::Size => ferrow_ipc::Sort::Size,
         SortKey::Modified => ferrow_ipc::Sort::Modified,
         SortKey::Created => ferrow_ipc::Sort::Created,
@@ -1426,5 +1491,60 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         drop(StopOnDrop(done.clone()));
         assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn remote_sort_pending_wakes_with_sort_ready_once_prepared() {
+        let name = format!("ferrow-remote-sort-wake-{}", std::process::id());
+        let endpoint = ferrow_ipc::Endpoint::named(&name);
+        let listener = ferrow_ipc::Listener::bind(&endpoint).unwrap();
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = ferrow_ipc::serve_cancellable(stream, move |_ctx, req| match req {
+                ferrow_ipc::Request::Page { .. } => {
+                    let n = polls_srv.fetch_add(1, Ordering::Relaxed);
+                    vec![ferrow_ipc::Response::Rows {
+                        rows: Vec::new(),
+                        columns: 3,
+                        sort_pending: n == 0,
+                        more: false,
+                    }]
+                }
+                _ => vec![ferrow_ipc::Response::Count { n: 0 }],
+            });
+        });
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let mut w = Worker::new(ev_tx, || {}).with_commands(cmd_tx);
+        // Connect dummy client so Remote exists, pointing at the mock endpoint.
+        let dummy_ep = ferrow_ipc::Endpoint::named(&format!(
+            "ferrow-remote-sort-dummy-{}",
+            std::process::id()
+        ));
+        let dummy_listener = ferrow_ipc::Listener::bind(&dummy_ep).unwrap();
+        let dummy_srv = std::thread::spawn(move || {
+            let (mut s, _) = dummy_listener.accept().unwrap();
+            let _ = ferrow_ipc::server_handshake(&mut s);
+            s
+        });
+        let client = ferrow_ipc::Client::connect(&dummy_ep).unwrap();
+        let _keep = dummy_srv.join().unwrap();
+        w.remote = Some(Remote {
+            endpoint,
+            client,
+            current: None,
+        });
+
+        w.notify_when_remote_sorted(SortKey::Modified);
+        let cmd = cmd_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected SortReady wake");
+        assert!(matches!(cmd, Command::Forward(Event::SortReady)));
+        assert!(polls.load(Ordering::Relaxed) >= 2);
+        drop(w);
+        let _ = server.join();
     }
 }

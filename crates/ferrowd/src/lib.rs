@@ -415,6 +415,40 @@ fn snapshot_search(
             let o = by_name();
             return if descending { o.reverse() } else { o };
         }
+        if key == ferrow_query::SortKey::Folder {
+            let chain = |idx: &Index, id: u32| {
+                let mut v = Vec::new();
+                let mut cur = idx.parent(id);
+                while cur != ferrow_index::ROOT_PARENT {
+                    v.push(cur);
+                    cur = idx.parent(cur);
+                }
+                v.reverse();
+                v
+            };
+            let ca = chain(ia, a.id);
+            let cb = chain(ib, b.id);
+            let mut folder_ord = std::cmp::Ordering::Equal;
+            for (&pa, &pb) in ca.iter().zip(cb.iter()) {
+                let o = ia
+                    .folded_name(pa)
+                    .cmp(ib.folded_name(pb))
+                    .then_with(|| ia.name(pa).cmp(ib.name(pb)));
+                if o != std::cmp::Ordering::Equal {
+                    folder_ord = o;
+                    break;
+                }
+            }
+            if folder_ord == std::cmp::Ordering::Equal {
+                folder_ord = ca.len().cmp(&cb.len());
+            }
+            return (if descending {
+                folder_ord.reverse()
+            } else {
+                folder_ord
+            })
+            .then_with(by_name);
+        }
         let value = |h: Hit, i: &Index| i.metadata_value(key, h.id);
         match (value(a, ia), value(b, ib)) {
             (Some(x), Some(y)) => {
@@ -478,6 +512,7 @@ const MAX_PAGE_ROWS: usize = 2_000;
 fn sort_key(sort: ferrow_ipc::Sort) -> ferrow_query::SortKey {
     match sort {
         ferrow_ipc::Sort::Name => ferrow_query::SortKey::Name,
+        ferrow_ipc::Sort::Folder => ferrow_query::SortKey::Folder,
         ferrow_ipc::Sort::Size => ferrow_query::SortKey::Size,
         ferrow_ipc::Sort::Modified => ferrow_query::SortKey::Modified,
         ferrow_ipc::Sort::Created => ferrow_query::SortKey::Created,
@@ -528,13 +563,7 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
                 Err(e) => return vec![bad_request(e.to_string())],
             };
             let options = SearchOptions {
-                sort: match sort {
-                    ferrow_ipc::Sort::Name => ferrow_query::SortKey::Name,
-                    ferrow_ipc::Sort::Size => ferrow_query::SortKey::Size,
-                    ferrow_ipc::Sort::Modified => ferrow_query::SortKey::Modified,
-                    ferrow_ipc::Sort::Created => ferrow_query::SortKey::Created,
-                    ferrow_ipc::Sort::Accessed => ferrow_query::SortKey::Accessed,
-                },
+                sort: sort_key(sort),
                 descending: flags & ferrow_ipc::protocol::QUERY_DESCENDING != 0,
                 limit: Some(if limit == 0 {
                     MAX_QUERY_RESULTS + 1
@@ -1191,6 +1220,40 @@ mod delta_search_tests {
                 let o = by_name();
                 return if descending { o.reverse() } else { o };
             }
+            if key == SortKey::Folder {
+                let chain = |idx: &Index, id: u32| {
+                    let mut v = Vec::new();
+                    let mut cur = idx.parent(id);
+                    while cur != ferrow_index::ROOT_PARENT {
+                        v.push(cur);
+                        cur = idx.parent(cur);
+                    }
+                    v.reverse();
+                    v
+                };
+                let ca = chain(ia, a.id);
+                let cb = chain(ib, b.id);
+                let mut folder_ord = std::cmp::Ordering::Equal;
+                for (&pa, &pb) in ca.iter().zip(cb.iter()) {
+                    let o = ia
+                        .folded_name(pa)
+                        .cmp(ib.folded_name(pb))
+                        .then_with(|| ia.name(pa).cmp(ib.name(pb)));
+                    if o != std::cmp::Ordering::Equal {
+                        folder_ord = o;
+                        break;
+                    }
+                }
+                if folder_ord == std::cmp::Ordering::Equal {
+                    folder_ord = ca.len().cmp(&cb.len());
+                }
+                return (if descending {
+                    folder_ord.reverse()
+                } else {
+                    folder_ord
+                })
+                .then_with(by_name);
+            }
             let value = |h: Hit, i: &Index| i.metadata_value(key, h.id);
             match (value(a, ia), value(b, ib)) {
                 (Some(x), Some(y)) => {
@@ -1243,7 +1306,7 @@ mod delta_search_tests {
             // Metadata orders are built in the background on first use; a
             // search before they are ready falls back to name order, which
             // would compare a different path with itself.
-            for key in [SortKey::Size, SortKey::Modified] {
+            for key in [SortKey::Folder, SortKey::Size, SortKey::Modified] {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
                 while snap.index.request_sort(key) != ferrow_index::SortStatus::Ready {
                     assert!(std::time::Instant::now() < until, "sort order never ready");
@@ -1255,6 +1318,8 @@ mod delta_search_tests {
                 for (sort, descending) in [
                     (SortKey::Name, false),
                     (SortKey::Name, true),
+                    (SortKey::Folder, false),
+                    (SortKey::Folder, true),
                     (SortKey::Size, false),
                     (SortKey::Size, true),
                     (SortKey::Modified, false),

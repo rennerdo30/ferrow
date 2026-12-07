@@ -22,7 +22,7 @@ pub use metadata::{
     ColumnSet, EntryMetadata, MetadataOrder, SortKey, SortStatus, SortTicket, metadata_timestamp,
     timestamp_ticks,
 };
-use metadata::{MetadataColumns, ShardMeta};
+use metadata::{FolderOrder, MetadataColumns, ShardMeta};
 use store::Col;
 
 pub use persist::{LoadError, LoadTimings, MetadataLoad, SaveError, VERIFY_BUFFER, Verified};
@@ -84,7 +84,8 @@ pub fn fold_name(name: &[u8], out: &mut Vec<u8>) {
 #[derive(Debug)]
 pub struct Index {
     metadata: MetadataColumns,
-    parent: Col<u32>,
+    folder_order: Arc<FolderOrder>,
+    parent: Arc<Col<u32>>,
     name_off: Col<u32>,
     name_len: Col<u16>,
     flags: Col<u16>,
@@ -93,6 +94,12 @@ pub struct Index {
     sorted: Arc<Col<u32>>,
     /// The checksum field of the file this index is mapped from.
     file_checksum: Option<u32>,
+}
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        self.folder_order.retire();
+    }
 }
 
 impl Index {
@@ -113,11 +120,22 @@ impl Index {
     }
     /// Ready metadata order; `None` means the column was not indexed.
     pub fn metadata_order(&self, key: SortKey, descending: bool) -> Option<MetadataOrder<'_>> {
+        if key == SortKey::Folder {
+            return self.folder_order.order(descending);
+        }
         self.metadata.order(key, descending)
     }
     /// Start preparation once, without waiting, allocating by entry count, or
     /// borrowing the query pool. Pending searches can keep using name order.
     pub fn request_sort(&self, key: SortKey) -> SortStatus {
+        if key == SortKey::Folder {
+            return self.folder_order.request_for(
+                self.parent.clone(),
+                self.sorted.clone(),
+                None,
+                || {},
+            );
+        }
         self.metadata.request(key, self.sorted.clone(), None)
     }
     /// [`Index::request_sort`], with `start` run first on the preparing
@@ -129,6 +147,14 @@ impl Index {
         key: SortKey,
         start: impl FnOnce() + Send + 'static,
     ) -> SortStatus {
+        if key == SortKey::Folder {
+            return self.folder_order.request_for(
+                self.parent.clone(),
+                self.sorted.clone(),
+                None,
+                start,
+            );
+        }
         self.metadata
             .request_starting(key, self.sorted.clone(), start)
     }
@@ -140,6 +166,14 @@ impl Index {
         key: SortKey,
         cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> SortStatus {
+        if key == SortKey::Folder {
+            return self.folder_order.request_for(
+                self.parent.clone(),
+                self.sorted.clone(),
+                Some(cancel),
+                || {},
+            );
+        }
         self.metadata
             .request(key, self.sorted.clone(), Some(cancel))
     }
@@ -149,10 +183,21 @@ impl Index {
         key: SortKey,
         hook: Arc<dyn Fn() + Send + Sync>,
     ) -> SortStatus {
+        if key == SortKey::Folder {
+            return self.folder_order.request_for(
+                self.parent.clone(),
+                self.sorted.clone(),
+                None,
+                move || hook(),
+            );
+        }
         self.metadata
             .request_with_hook(key, self.sorted.clone(), hook)
     }
     pub fn sort_ticket(&self, key: SortKey) -> Option<SortTicket> {
+        if key == SortKey::Folder {
+            return Some(self.folder_order.ticket());
+        }
         self.metadata.ticket(key)
     }
     #[cfg(feature = "bench-internals")]
@@ -244,6 +289,7 @@ impl Index {
             + self.arena.heap_bytes()
             + self.folded_arena.heap_bytes()
             + self.sorted.heap_bytes()
+            + self.folder_order.heap_bytes()
             + self.metadata.heap_bytes()
             + std::mem::size_of::<Vec<u32>>()
             + 2 * std::mem::size_of::<usize>()
@@ -259,6 +305,7 @@ impl Index {
             + self.arena.mapped_bytes()
             + self.folded_arena.mapped_bytes()
             + self.sorted.mapped_bytes()
+            + self.folder_order.mapped_bytes()
             + self.metadata.mapped_bytes()
     }
 
@@ -273,6 +320,7 @@ impl Index {
     pub(crate) fn use_scratch_beside(&self, path: &std::path::Path) {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             self.metadata.set_scratch_dir(dir);
+            self.folder_order.set_scratch_dir(dir);
         }
     }
 
@@ -296,6 +344,7 @@ impl Index {
             ("name_arena".into(), self.arena.heap_bytes()),
             ("folded_arena".into(), self.folded_arena.heap_bytes()),
             ("name_order".into(), self.sorted.heap_bytes()),
+            ("folder_order".into(), self.folder_order.heap_bytes()),
         ];
         let mut columns = Vec::new();
         self.metadata.heap_parts(&mut columns);
@@ -366,7 +415,8 @@ impl Index {
     pub(crate) fn from_columns(c: OwnedColumns) -> Index {
         Index {
             metadata: MetadataColumns::default(),
-            parent: c.parent,
+            folder_order: Arc::new(FolderOrder::default()),
+            parent: Arc::new(c.parent),
             name_off: c.name_off,
             name_len: c.name_len,
             flags: c.flags,
@@ -679,7 +729,8 @@ impl IndexBuilder {
         let metadata_sort = std::time::Duration::ZERO;
         let index = Index {
             metadata,
-            parent: parent.into(),
+            folder_order: Arc::new(FolderOrder::default()),
+            parent: Arc::new(parent.into()),
             name_off: name_off.into(),
             name_len: name_len.into(),
             flags: ent_flags.into(),
@@ -1219,7 +1270,10 @@ mod tests {
         // capacity and len differ everywhere: a heap_bytes() that used
         // len() instead of capacity() (or dropped a column) cannot
         // accidentally produce the same total.
-        idx.parent.owned_mut().reserve(37);
+        Arc::get_mut(&mut idx.parent)
+            .unwrap()
+            .owned_mut()
+            .reserve(37);
         idx.name_off.owned_mut().reserve(41);
         idx.name_len.owned_mut().reserve(43);
         idx.flags.owned_mut().reserve(47);
