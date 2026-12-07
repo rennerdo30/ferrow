@@ -159,6 +159,7 @@ impl SnapshotStore {
 
     /// Release every waiting `Watch` (server shutdown).
     pub fn close_watchers(&self) {
+        self.inner.load().index.retire_trigrams();
         let (closing, wake) = &*self.watchers;
         *closing.lock().unwrap_or_else(|e| e.into_inner()) = true;
         wake.notify_all();
@@ -175,10 +176,16 @@ impl SnapshotStore {
     }
 
     fn publish(&self, snapshot: Snapshot, retire: impl FnOnce(Arc<Snapshot>)) {
-        snapshot.index.warm_trigrams_background();
+        let new_index = snapshot.index.clone();
+        new_index.warm_trigrams_background();
         // swap returns the old Arc: reclamation happens after publication,
         // without holding a reader/writer or application publication lock.
         let old = self.inner.swap(Arc::new(snapshot));
+        // Cancel any in-flight warmup for a replaced base index; live-delta
+        // updates share the same `Arc<Index>` so their warmup keeps running.
+        if !Arc::ptr_eq(&old.index, &new_index) {
+            old.index.retire_trigrams();
+        }
         // Increment after publishing the pointer, before notifying persistence.
         // A saver reads the generation before acquiring its snapshot, so it
         // may conservatively save again but cannot certify an older snapshot.

@@ -82,6 +82,7 @@ impl TrigramIndex {
         folded_arena: &[u8],
         dir: Option<&Path>,
         cancelled: &AtomicBool,
+        parallel: bool,
     ) -> Option<TrigramIndex> {
         let n = name_off.len();
         let num_blocks = n.div_ceil(TRIGRAM_BLOCK);
@@ -95,7 +96,12 @@ impl TrigramIndex {
             });
         }
 
-        let mut scratch = Scratch::<u64>::zeroed(total_words, dir);
+        // For file-backed indexes (`dir.is_some()`), never silently fall back
+        // to private heap on a full disk (ADR 0007): skip trigrams instead.
+        let mut scratch = match dir {
+            Some(d) => Scratch::<u64>::try_zeroed(total_words, d).ok()?,
+            None => Scratch::<u64>::zeroed(total_words, None),
+        };
         let aborted = AtomicBool::new(false);
 
         /// Disjoint-column writer: word `word_idx` writes only to
@@ -114,45 +120,57 @@ impl TrigramIndex {
         }
 
         let ptr = TablePtr(scratch.as_mut_slice().as_mut_ptr());
-        (0..words_per_bucket).into_par_iter().for_each_init(
-            || vec![0u64; TRIGRAM_BUCKETS],
-            |local, word_idx| {
-                if aborted.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
-                    aborted.store(true, Ordering::Relaxed);
-                    return;
-                }
-                local.fill(0);
-                let first_block = word_idx * 64;
-                let block_count = 64.min(num_blocks - first_block);
-                for j in 0..block_count {
-                    let bit = 1u64.wrapping_shl(j as u32);
-                    let entry_start = (first_block + j) * TRIGRAM_BLOCK;
-                    let entry_end = (entry_start + TRIGRAM_BLOCK).min(n);
-                    for i in entry_start..entry_end {
-                        let off = name_off[i] as usize;
-                        let len = name_len[i] as usize;
-                        if len < 2 {
-                            continue;
-                        }
-                        let name = &folded_arena[off..off + len];
-                        local[trigram_bucket(0, name[0], name[1])] |= bit;
-                        local[trigram_bucket(name[len - 2], name[len - 1], 0)] |= bit;
-                        if len >= 3 {
-                            for w in name.windows(3) {
-                                local[trigram_bucket(w[0], w[1], w[2])] |= bit;
-                            }
+        let fill_word = |local: &mut Vec<u64>, word_idx: usize| {
+            if aborted.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
+                aborted.store(true, Ordering::Relaxed);
+                return;
+            }
+            local.fill(0);
+            let first_block = word_idx * 64;
+            let block_count = 64.min(num_blocks - first_block);
+            for j in 0..block_count {
+                let bit = 1u64.wrapping_shl(j as u32);
+                let entry_start = (first_block + j) * TRIGRAM_BLOCK;
+                let entry_end = (entry_start + TRIGRAM_BLOCK).min(n);
+                for i in entry_start..entry_end {
+                    let off = name_off[i] as usize;
+                    let len = name_len[i] as usize;
+                    if len < 2 {
+                        continue;
+                    }
+                    let name = &folded_arena[off..off + len];
+                    local[trigram_bucket(0, name[0], name[1])] |= bit;
+                    local[trigram_bucket(name[len - 2], name[len - 1], 0)] |= bit;
+                    if len >= 3 {
+                        for w in name.windows(3) {
+                            local[trigram_bucket(w[0], w[1], w[2])] |= bit;
                         }
                     }
                 }
-                for (b, &word) in local.iter().enumerate() {
-                    if word != 0 {
-                        // SAFETY: `b * words_per_bucket + word_idx` is in-bounds
-                        // and unique to this `word_idx` task.
-                        unsafe { ptr.write(b * words_per_bucket + word_idx, word) };
-                    }
+            }
+            for (b, &word) in local.iter().enumerate() {
+                if word != 0 {
+                    // SAFETY: `b * words_per_bucket + word_idx` is in-bounds
+                    // and unique to this `word_idx` task.
+                    unsafe { ptr.write(b * words_per_bucket + word_idx, word) };
                 }
-            },
-        );
+            }
+        };
+
+        if parallel {
+            (0..words_per_bucket).into_par_iter().for_each_init(
+                || vec![0u64; TRIGRAM_BUCKETS],
+                |local, word_idx| fill_word(local, word_idx),
+            );
+        } else {
+            let mut local = vec![0u64; TRIGRAM_BUCKETS];
+            for word_idx in 0..words_per_bucket {
+                fill_word(&mut local, word_idx);
+                if aborted.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
 
         if aborted.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
             return None;
@@ -162,6 +180,19 @@ impl TrigramIndex {
             words_per_bucket,
             num_blocks,
         })
+    }
+}
+
+struct ResetOnDrop<'a> {
+    state: &'a AtomicU8,
+    armed: bool,
+}
+
+impl Drop for ResetOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -198,6 +229,10 @@ impl TrigramSlot {
         self.retired.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn is_unbuilt_and_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) == 0 && !self.retired.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         self.index.get().map_or(0, TrigramIndex::heap_bytes)
     }
@@ -225,6 +260,17 @@ impl TrigramSlot {
         folded_arena: &[u8],
         cancel: &AtomicBool,
     ) -> Option<&TrigramIndex> {
+        self.get_or_build_mode(name_off, name_len, folded_arena, cancel, true)
+    }
+
+    fn get_or_build_mode(
+        &self,
+        name_off: &[u32],
+        name_len: &[u16],
+        folded_arena: &[u8],
+        cancel: &AtomicBool,
+        parallel: bool,
+    ) -> Option<&TrigramIndex> {
         let state = self.state.load(Ordering::Acquire);
         if state == 2 {
             return self.index.get();
@@ -239,32 +285,35 @@ impl TrigramSlot {
         {
             return self.get_if_ready();
         }
+        let mut guard = ResetOnDrop {
+            state: &self.state,
+            armed: true,
+        };
         let dir = self.scratch.get().map(PathBuf::as_path);
         let built = if self.retired.load(Ordering::Relaxed) {
             None
         } else {
-            TrigramIndex::build(name_off, name_len, folded_arena, dir, cancel)
+            TrigramIndex::build(name_off, name_len, folded_arena, dir, cancel, parallel)
         };
         match built {
             Some(tri) => {
                 let _ = self.index.set(tri);
+                guard.armed = false;
                 self.state.store(2, Ordering::Release);
                 self.index.get()
             }
-            None => {
-                self.state.store(0, Ordering::Release);
-                None
-            }
+            None => None,
         }
     }
 
-    /// Build using the slot's own retirement flag (for background warmup).
+    /// Build sequentially using the slot's own retirement flag (for background
+    /// warmup without competing with the global Rayon query pool).
     pub(crate) fn build_background(
         self: &Arc<Self>,
         name_off: &[u32],
         name_len: &[u16],
         folded_arena: &[u8],
     ) {
-        let _ = self.get_or_build(name_off, name_len, folded_arena, &self.retired);
+        let _ = self.get_or_build_mode(name_off, name_len, folded_arena, &self.retired, false);
     }
 }

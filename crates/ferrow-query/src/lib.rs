@@ -563,15 +563,22 @@ fn prefilter_bits<M: EntryMatcher>(
     let stride = n / PREFILTER_SAMPLE_RUNS;
     let (mut sampled, mut passed, mut hits) = (0usize, 0usize, 0usize);
     let mut scratch = Scratch::default();
+    let use_prefilter = matcher.has_prefilter();
     for run in 0..PREFILTER_SAMPLE_RUNS {
         let start = run * stride;
         for id in start..(start + PREFILTER_SAMPLE_RUN).min(n) {
             sampled += 1;
-            if matcher.prefilter(index, id as u32, &mut scratch, cancel) {
-                passed += 1;
-                if limit.is_some() {
-                    hits += usize::from(matcher.matches(index, id as u32, &mut scratch, cancel));
+            if use_prefilter {
+                if matcher.prefilter(index, id as u32, &mut scratch, cancel) {
+                    passed += 1;
+                    if limit.is_some() {
+                        hits +=
+                            usize::from(matcher.matches(index, id as u32, &mut scratch, cancel));
+                    }
                 }
+            } else if matcher.matches(index, id as u32, &mut scratch, cancel) {
+                passed += 1;
+                hits += 1;
             }
         }
         if cancel.is_cancelled() {
@@ -610,9 +617,8 @@ fn build_prefilter_bits<M: EntryMatcher>(
     let mut bits = vec![0u64; n.div_ceil(64)];
     bits.par_chunks_mut(BLOCK_SIZE / 64)
         .enumerate()
-        .for_each(|(chunk, words)| {
+        .for_each_init(Scratch::default, |scratch, (chunk, words)| {
             let start = chunk * BLOCK_SIZE;
-            let mut scratch = Scratch::default();
             for (w, word) in words.iter_mut().enumerate() {
                 if w % (CANCEL_INTERVAL / 64) == 0 && cancel.is_cancelled() {
                     return;
@@ -621,7 +627,7 @@ fn build_prefilter_bits<M: EntryMatcher>(
                 let mut value = 0u64;
                 for bit in 0..64.min(n - base) {
                     let id = (base + bit) as u32;
-                    value |= u64::from(matcher.prefilter(index, id, &mut scratch, cancel)) << bit;
+                    value |= u64::from(matcher.prefilter(index, id, scratch, cancel)) << bit;
                 }
                 *word = value;
             }
@@ -645,15 +651,22 @@ fn sample_is_selective<M: EntryMatcher>(
     let stride = n / PREFILTER_SAMPLE_RUNS;
     let (mut sampled, mut passed, mut hits) = (0usize, 0usize, 0usize);
     let mut scratch = Scratch::default();
+    let use_prefilter = matcher.has_prefilter();
     for run in 0..PREFILTER_SAMPLE_RUNS {
         let start = run * stride;
         for id in start..(start + PREFILTER_SAMPLE_RUN).min(n) {
             sampled += 1;
-            if matcher.prefilter(index, id as u32, &mut scratch, cancel) {
-                passed += 1;
-                if limit.is_some() {
-                    hits += usize::from(matcher.matches(index, id as u32, &mut scratch, cancel));
+            if use_prefilter {
+                if matcher.prefilter(index, id as u32, &mut scratch, cancel) {
+                    passed += 1;
+                    if limit.is_some() {
+                        hits +=
+                            usize::from(matcher.matches(index, id as u32, &mut scratch, cancel));
+                    }
                 }
+            } else if matcher.matches(index, id as u32, &mut scratch, cancel) {
+                passed += 1;
+                hits += 1;
             }
         }
         if cancel.is_cancelled() {
@@ -686,9 +699,8 @@ fn scan_trigram_blocks<M: EntryMatcher>(
         .par_iter()
         .enumerate()
         .filter(|(_, word)| **word != 0)
-        .map(|(word_idx, &word)| {
+        .map_init(Scratch::default, |scratch, (word_idx, &word)| {
             let mut found = Vec::new();
-            let mut scratch = Scratch::default();
             let mut w = word;
             let mut local_examined = 0usize;
             while w != 0 {
@@ -709,7 +721,7 @@ fn scan_trigram_blocks<M: EntryMatcher>(
                     {
                         continue;
                     }
-                    if matcher.matches(index, id as u32, &mut scratch, cancel) {
+                    if matcher.matches(index, id as u32, scratch, cancel) {
                         found.push(id as u32);
                     }
                 }
@@ -863,8 +875,7 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
     let total: usize = if use_candidates {
         candidates
             .par_chunks(BLOCK_SIZE)
-            .map(|chunk| {
-                let mut scratch = Scratch::default();
+            .map_init(Scratch::default, |scratch, chunk| {
                 let mut local = 0usize;
                 for sub in chunk.chunks(CANCEL_INTERVAL) {
                     if cancel.is_cancelled() {
@@ -873,13 +884,13 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                     local += match allowed {
                         None => sub
                             .iter()
-                            .filter(|&&id| matcher.matches(index, id, &mut scratch, cancel))
+                            .filter(|&&id| matcher.matches(index, id, scratch, cancel))
                             .count(),
                         Some(bits) => sub
                             .iter()
                             .filter(|&&id| {
                                 (bits[id as usize / 64] >> (id % 64)) & 1 != 0
-                                    && matcher.matches(index, id, &mut scratch, cancel)
+                                    && matcher.matches(index, id, scratch, cancel)
                             })
                             .count(),
                     };
@@ -892,8 +903,7 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
         mask.par_iter()
             .enumerate()
             .filter(|(_, word)| **word != 0)
-            .map(|(word_idx, &word)| {
-                let mut scratch = Scratch::default();
+            .map_init(Scratch::default, |scratch, (word_idx, &word)| {
                 let mut local = 0usize;
                 let mut w = word;
                 while w != 0 {
@@ -909,12 +919,12 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                     let end = (start + TRIGRAM_BLOCK).min(n);
                     local += match allowed {
                         None => (start..end)
-                            .filter(|&id| matcher.matches(index, id as u32, &mut scratch, cancel))
+                            .filter(|&id| matcher.matches(index, id as u32, scratch, cancel))
                             .count(),
                         Some(bits) => (start..end)
                             .filter(|&id| {
                                 (bits[id / 64] >> (id % 64)) & 1 != 0
-                                    && matcher.matches(index, id as u32, &mut scratch, cancel)
+                                    && matcher.matches(index, id as u32, scratch, cancel)
                             })
                             .count(),
                     };
@@ -936,7 +946,7 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
         let needle_len = anchor_finder.needle().len();
         (0..n.div_ceil(BLOCK_SIZE))
             .into_par_iter()
-            .map(|chunk| {
+            .map_init(Scratch::default, |scratch, chunk| {
                 if cancel.is_cancelled() {
                     return 0usize;
                 }
@@ -949,7 +959,6 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                     name_off[end] as usize
                 };
                 let slice = &arena[byte_start..byte_end];
-                let mut scratch = Scratch::default();
                 let mut local = 0usize;
                 let mut id = start;
                 let mut pos = 0usize;
@@ -980,7 +989,7 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                                 index,
                                 id as u32,
                                 skip_idx,
-                                &mut scratch,
+                                scratch,
                                 cancel,
                             )
                         {
@@ -994,8 +1003,7 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
     } else {
         (0..index.len().div_ceil(BLOCK_SIZE))
             .into_par_iter()
-            .map(|chunk| {
-                let mut scratch = Scratch::default();
+            .map_init(Scratch::default, |scratch, chunk| {
                 let start = chunk * BLOCK_SIZE;
                 let end = (start + BLOCK_SIZE).min(index.len());
                 let mut total = 0;
@@ -1006,12 +1014,12 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                     let range = start..(start + CANCEL_INTERVAL).min(end);
                     total += match allowed {
                         None => range
-                            .filter(|&id| matcher.matches(index, id as u32, &mut scratch, cancel))
+                            .filter(|&id| matcher.matches(index, id as u32, scratch, cancel))
                             .count(),
                         Some(bits) => range
                             .filter(|&id| {
                                 bits[id / 64] >> (id % 64) & 1 != 0
-                                    && matcher.matches(index, id as u32, &mut scratch, cancel)
+                                    && matcher.matches(index, id as u32, scratch, cancel)
                             })
                             .count(),
                     };

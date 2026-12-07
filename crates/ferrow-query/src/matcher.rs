@@ -402,24 +402,19 @@ impl Default for DirCacheSlot {
 }
 
 /// Buffers belong to one worker and are reused for every candidate.
+#[derive(Default)]
 pub(crate) struct Scratch {
     path: Vec<u8>,
     folded: Vec<u8>,
     chain: Vec<u32>,
     ready: Option<u32>,
-    dir_cache: Box<[DirCacheSlot; DIR_CACHE_SIZE]>,
+    dir_cache: Option<Box<[DirCacheSlot; DIR_CACHE_SIZE]>>,
 }
 
-impl Default for Scratch {
-    fn default() -> Self {
-        Self {
-            path: Vec::new(),
-            folded: Vec::new(),
-            chain: Vec::new(),
-            ready: None,
-            dir_cache: Box::new([DirCacheSlot::default(); DIR_CACHE_SIZE]),
-        }
-    }
+#[inline]
+fn dir_cache_slot(dir_id: u32, term_idx: u16) -> usize {
+    ((dir_id as usize) ^ (term_idx as usize).wrapping_mul(0x517C_C1B7)).wrapping_mul(0x9E37_79B1)
+        & DIR_CACHE_MASK
 }
 
 impl Scratch {
@@ -488,8 +483,11 @@ impl Scratch {
         let case_sensitive = p.term.case_sensitive;
         let ascii_needle = p.needle.is_ascii();
         let finder = &p.finder;
-        let slot_idx = (dir_id as usize).wrapping_mul(0x9E37_79B1) & DIR_CACHE_MASK;
-        let cached = self.dir_cache[slot_idx];
+        let cache = self
+            .dir_cache
+            .get_or_insert_with(|| Box::new([DirCacheSlot::default(); DIR_CACHE_SIZE]));
+        let slot_idx = dir_cache_slot(dir_id, term_idx);
+        let cached = cache[slot_idx];
         if cached.state != 0 && cached.dir_id == dir_id && cached.term_idx == term_idx {
             return Some(cached.state);
         }
@@ -501,8 +499,8 @@ impl Scratch {
             if self.chain.len().is_multiple_of(64) && cancel.is_cancelled() {
                 return None;
             }
-            let s_idx = (cur as usize).wrapping_mul(0x9E37_79B1) & DIR_CACHE_MASK;
-            let entry = self.dir_cache[s_idx];
+            let s_idx = dir_cache_slot(cur, term_idx);
+            let entry = cache[s_idx];
             if entry.state != 0 && entry.dir_id == cur && entry.term_idx == term_idx {
                 base_state = entry.state;
                 break;
@@ -525,8 +523,8 @@ impl Scratch {
                     state = 2;
                 }
             }
-            let s_idx = (d as usize).wrapping_mul(0x9E37_79B1) & DIR_CACHE_MASK;
-            self.dir_cache[s_idx] = DirCacheSlot {
+            let s_idx = dir_cache_slot(d, term_idx);
+            cache[s_idx] = DirCacheSlot {
                 dir_id: d,
                 term_idx,
                 state,
@@ -912,6 +910,14 @@ impl GeneralMatcher {
     /// Resolve `Filter::Parent` terms once via binary search on `index.sorted()`,
     /// turning per-entry full-path reconstruction into an O(1) parent-id check.
     fn bind_index(&mut self, index: &Index, cancel: &CancelToken) {
+        if cancel.is_cancelled()
+            || !self
+                .terms
+                .iter()
+                .any(|p| matches!(p.term.pattern, Pattern::Filter(Filter::Parent(_))))
+        {
+            return;
+        }
         let sep = std::path::MAIN_SEPARATOR as u8;
         let sorted = index.sorted();
         let mut scratch = Scratch::default();

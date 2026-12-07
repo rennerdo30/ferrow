@@ -250,9 +250,15 @@ impl Index {
             .get_or_build(&self.name_off, &self.name_len, &self.folded_arena, cancel)
     }
 
-    /// Warm the block-level trigram index on a background thread.
+    /// Cancel any in-flight background trigram warmup for this index.
+    pub fn retire_trigrams(&self) {
+        self.trigrams.retire();
+    }
+
+    /// Warm the block-level trigram index sequentially on a background thread
+    /// so it never competes with the global Rayon query pool.
     pub fn warm_trigrams_background(self: &Arc<Self>) {
-        if self.len() < TRIGRAM_MIN_ENTRIES || self.trigrams.get_if_ready().is_some() {
+        if self.len() < TRIGRAM_MIN_ENTRIES || !self.trigrams.is_unbuilt_and_active() {
             return;
         }
         let idx = self.clone();
