@@ -968,6 +968,48 @@ impl<T: Value> Column<T> {
     ) -> SortStatus {
         self.request_for(names, None, before)
     }
+    /// Stable, cancellable, zero-heap merge sort for overflow slices using an
+    /// already-allocated scratch slice of the same length.
+    fn sort_pairs<P: RadixPair>(
+        &self,
+        pairs: &mut [P],
+        scratch: &mut [P],
+    ) -> Result<(), PreparationCancelled> {
+        self.check_live()?;
+        if pairs.len() <= PREPARE_INTERVAL {
+            pairs.sort_by(|a, b| self.cmp(a.id(), b.id()));
+            return self.check_live();
+        }
+        let mid = pairs.len() / 2;
+        let (left, right) = pairs.split_at_mut(mid);
+        let rlen = right.len();
+        self.sort_pairs(left, &mut scratch[..mid])?;
+        self.sort_pairs(right, &mut scratch[..rlen])?;
+        if self.cmp(pairs[mid - 1].id(), pairs[mid].id()) != Ordering::Greater {
+            return self.check_live();
+        }
+        for (i, chunk) in pairs[..mid].chunks(PREPARE_INTERVAL).enumerate() {
+            self.check_live()?;
+            let at = i * PREPARE_INTERVAL;
+            scratch[at..at + chunk.len()].copy_from_slice(chunk);
+        }
+        let (mut l, mut r, mut out) = (0, mid, 0usize);
+        while l < mid {
+            if out.is_multiple_of(PREPARE_INTERVAL) {
+                self.check_live()?;
+            }
+            if r == pairs.len() || self.cmp(scratch[l].id(), pairs[r].id()) != Ordering::Greater {
+                pairs[out] = scratch[l];
+                l += 1;
+            } else {
+                pairs[out] = pairs[r];
+                r += 1;
+            }
+            out += 1;
+        }
+        self.check_live()
+    }
+
     fn build_order(
         &self,
         names: &[u32],
@@ -1234,12 +1276,19 @@ impl<T: Value> Column<T> {
             return Err(PreparationCancelled);
         }
 
-        // Tiny overflow regions (usually empty): stable comparison sort in place.
+        // Overflow regions (usually empty, but NTFS can have pre-1970 FILETIMEs):
+        // stable, cancellable, zero-heap merge sort using unused slices of `buf_a`.
         if total_neg > 1 {
-            buf_b.as_mut_slice()[..neg_end].sort_by(|a, b| self.cmp(a.id(), b.id()));
+            self.sort_pairs(
+                &mut buf_b.as_mut_slice()[..neg_end],
+                &mut buf_a.as_mut_slice()[..neg_end],
+            )?;
         }
         if total_pos > 1 {
-            buf_b.as_mut_slice()[norm_end..known].sort_by(|a, b| self.cmp(a.id(), b.id()));
+            self.sort_pairs(
+                &mut buf_b.as_mut_slice()[norm_end..known],
+                &mut buf_a.as_mut_slice()[norm_end..known],
+            )?;
         }
 
         // Remaining radix passes over ONLY the normal range [neg_end..norm_end].
@@ -1334,11 +1383,19 @@ impl<T: Value> Column<T> {
         }
 
         // Final pass: pack PackedIds in parallel with exact group-start bits.
+        // Drop `buf_a` before allocating `out` when it is no longer needed,
+        // reducing peak temporary disk usage.
+        let buf_a = if norm_in_a {
+            Some(buf_a)
+        } else {
+            drop(buf_a);
+            None
+        };
         let width = PackedIds::width(n);
         let flag = 1u64 << (width * 8 - 1);
         let mut out = crate::store::Scratch::<u8>::zeroed(n * width, dir);
         {
-            let a_slice: &[P] = &buf_a;
+            let a_slice: &[P] = buf_a.as_deref().unwrap_or(&[]);
             let b_slice: &[P] = &buf_b;
             let entry_at = |i: usize| -> P {
                 if norm_in_a && i >= neg_end && i < norm_end {
@@ -1946,7 +2003,10 @@ fn build_folder_order(
         buckets[r] += 1;
     }
     let mut num_groups = 0usize;
-    for &c in buckets.iter() {
+    for (i, &c) in buckets.iter().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
         if c > 0 {
             num_groups += 1;
         }
@@ -1955,7 +2015,10 @@ fn build_folder_order(
     let group_starts = group_starts_buf.as_mut_slice();
     let mut running = 0u32;
     let mut g = 0usize;
-    for slot in buckets.iter_mut() {
+    for (i, slot) in buckets.iter_mut().enumerate() {
+        if i.is_multiple_of(PREPARE_INTERVAL) {
+            check()?;
+        }
         let count = *slot;
         *slot = running;
         if count > 0 {

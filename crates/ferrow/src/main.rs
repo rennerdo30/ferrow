@@ -217,7 +217,9 @@ fn parse_args(rest: &[std::ffi::OsString]) -> Result<Args, String> {
                     Some("created") => SortKey::Created,
                     Some("accessed") => SortKey::Accessed,
                     _ => {
-                        return Err("--sort needs name|folder|size|modified|created|accessed".into());
+                        return Err(
+                            "--sort needs name|folder|size|modified|created|accessed".into()
+                        );
                     }
                 };
             }

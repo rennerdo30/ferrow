@@ -823,7 +823,9 @@ impl<W: Fn()> Worker<W> {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
-        self.remote_sort_cancel = Some(cancel.clone());
+        if let Some(old) = self.remote_sort_cancel.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
         let ipc_sort = remote_sort(sort);
         let _ = std::thread::Builder::new()
             .name("ferrow-remote-sort-wait".into())
@@ -833,15 +835,17 @@ impl<W: Fn()> Worker<W> {
                 else {
                     return;
                 };
-                client.clear_deadline();
                 while !cancel.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(120));
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
+                    let _ = client.set_deadline(Instant::now() + Duration::from_secs(5));
                     match client.page("", 0, 1, ipc_sort, false) {
                         Ok((_, _, false)) => {
-                            let _ = commands.send(Command::Forward(Event::SortReady));
+                            if !cancel.load(Ordering::Relaxed) {
+                                let _ = commands.send(Command::Forward(Event::SortReady));
+                            }
                             return;
                         }
                         Ok((_, _, true)) => continue,
