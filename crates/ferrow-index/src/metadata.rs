@@ -1618,6 +1618,7 @@ impl<T: Value> Column<T> {
         at: &mut usize,
         n: usize,
         map: Option<&Arc<Mmap>>,
+        validate: bool,
     ) -> Result<Arc<Self>, LoadError> {
         let k = u32::from_le_bytes(take(data, at, 4)?.try_into().expect("checked width")) as usize;
         if k > n {
@@ -1654,19 +1655,37 @@ impl<T: Value> Column<T> {
             scratch: OnceLock::new(),
             signal: Arc::default(),
         };
+        if !validate {
+            return Ok(Arc::new(c));
+        }
         if !n.is_multiple_of(8) && c.valid.last().is_some_and(|v| *v >> (n % 8) != 0) {
             return Err(LoadError::Corrupt("noncanonical validity bitmap"));
         }
-        for (byte, &mask) in c.valid.iter().enumerate() {
-            if mask == 255 {
-                continue;
-            }
-            for bit in 0..8 {
-                let i = byte * 8 + bit;
-                if i < n && mask & (1 << bit) == 0 && c.code(i) != 0 {
-                    return Err(LoadError::Corrupt("noncanonical unknown metadata"));
+        const VALID_CHUNK_BYTES: usize = 8_192;
+        let check_chunk = |chunk_idx: usize, chunk: &[u8]| -> Result<(), LoadError> {
+            let base_byte = chunk_idx * VALID_CHUNK_BYTES;
+            for (offset, &mask) in chunk.iter().enumerate() {
+                if mask == 255 {
+                    continue;
+                }
+                let byte = base_byte + offset;
+                for bit in 0..8usize {
+                    let i = byte * 8 + bit;
+                    if i < n && (mask & 1u8.wrapping_shl(bit as u32)) == 0 && c.code(i) != 0 {
+                        return Err(LoadError::Corrupt("noncanonical unknown metadata"));
+                    }
                 }
             }
+            Ok(())
+        };
+        if c.valid.len() >= VALID_CHUNK_BYTES * 2 {
+            use rayon::prelude::*;
+            c.valid
+                .par_chunks(VALID_CHUNK_BYTES)
+                .enumerate()
+                .try_for_each(|(idx, chunk)| check_chunk(idx, chunk))?;
+        } else {
+            check_chunk(0, &c.valid)?;
         }
         for (slot, &id) in c.overflow_ids.iter().enumerate() {
             if id as usize >= n
@@ -2332,30 +2351,31 @@ impl MetadataColumns {
         n: usize,
         set: ColumnSet,
         map: Option<&Arc<Mmap>>,
+        validate: bool,
     ) -> Result<Self, LoadError> {
         Ok(Self {
             size: if set.contains(ColumnSet::SIZE) {
-                Some(Column::read(data, at, n, map)?)
+                Some(Column::read(data, at, n, map, validate)?)
             } else {
                 None
             },
             modified: if set.contains(ColumnSet::MODIFIED) {
-                Some(Column::read(data, at, n, map)?)
+                Some(Column::read(data, at, n, map, validate)?)
             } else {
                 None
             },
             created: if set.contains(ColumnSet::CREATED) {
-                Some(Column::read(data, at, n, map)?)
+                Some(Column::read(data, at, n, map, validate)?)
             } else {
                 None
             },
             accessed: if set.contains(ColumnSet::ACCESSED) {
-                Some(Column::read(data, at, n, map)?)
+                Some(Column::read(data, at, n, map, validate)?)
             } else {
                 None
             },
             attributes: if set.contains(ColumnSet::ATTRIBUTES) {
-                Some(Column::read(data, at, n, map)?)
+                Some(Column::read(data, at, n, map, validate)?)
             } else {
                 None
             },

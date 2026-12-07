@@ -111,6 +111,24 @@ impl Snapshot {
             mode: "loaded index file".into(),
         })
     }
+
+    /// Fast-path load for the service's own ACL-protected index file: maps in
+    /// < 1 ms without faulting the whole file for CRC-32. `serve` runs full
+    /// background verification (`Index::verify_mapped`) on the exact mapped
+    /// file once the event log is attached, evicting and rebuilding on error.
+    /// Falls back to [`from_file`] for older index versions or non-mappable files.
+    pub fn from_trusted_file(path: &std::path::Path) -> std::io::Result<Snapshot> {
+        let index = match Index::load_trusted(path) {
+            Ok(index) => index,
+            Err(_) => return Self::from_file(path),
+        };
+        Ok(Snapshot {
+            report: format!("loaded {} entries from {}", index.len(), path.display()),
+            index: Arc::new(index),
+            live: None,
+            mode: "loaded index file".into(),
+        })
+    }
 }
 
 /// The current snapshot, swap-able without blocking readers:
@@ -290,6 +308,9 @@ pub fn initial_snapshot(config: &DaemonConfig) -> std::io::Result<Snapshot> {
     if let Some(path) = &config.index_path
         && path.exists()
     {
+        if config.endpoint == Endpoint::default_service() {
+            return Snapshot::from_trusted_file(path);
+        }
         return Snapshot::from_file(path);
     }
     if !config.roots.is_empty() {
@@ -956,6 +977,52 @@ pub fn serve(
     if system && let Some(index) = &config.index_path {
         eventlog::attach_beside(index);
     }
+    // Verify a trusted-mounted system index in the background against the exact
+    // mapped file (after `service.log` is attached). If corruption is ever
+    // detected, immediately evict the corrupt snapshot and rebuild cleanly.
+    let verify_worker = if system && store.get().index.is_mapped() {
+        let mapped_index = store.get().index.clone();
+        let verify_store = store.clone();
+        let verify_shutdown = shutdown.clone();
+        let walk_options = (!config.roots.is_empty()).then(|| config.walk_options());
+        let save_path = config.index_path.clone();
+        match std::thread::Builder::new()
+            .name("ferrow-index-verify".into())
+            .spawn(move || {
+                if let Err(e) = mapped_index.verify_mapped() {
+                    eventlog::warn(format!(
+                        "saved index failed background verification ({e}); rebuilding"
+                    ));
+                    if Arc::ptr_eq(&verify_store.get().index, &mapped_index) {
+                        verify_store.swap(Snapshot::empty());
+                        if let Some(opts) = walk_options
+                            && !verify_shutdown.is_requested()
+                        {
+                            verify_store.rescan(&opts);
+                            if let Some(path) = save_path {
+                                let _ = verify_store.get().index.save(&path);
+                            }
+                        }
+                    }
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                eventlog::warn(format!(
+                    "could not spawn background index verifier ({e}); verifying inline"
+                ));
+                if let Err(ve) = store.get().index.verify_mapped() {
+                    eventlog::warn(format!(
+                        "saved index failed verification ({ve}); starting empty"
+                    ));
+                    store.swap(Snapshot::empty());
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     // The development endpoint ignores the policy: it serves its owner only.
     let access = if system {
         // Read what the account rules need (the Unix UID_MIN) now, not on a request.
@@ -1044,6 +1111,9 @@ pub fn serve(
     }
     if let Some(worker) = persistence {
         worker.finish()?;
+    }
+    if let Some(worker) = verify_worker {
+        let _ = worker.join();
     }
     result
 }
