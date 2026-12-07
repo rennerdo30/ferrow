@@ -346,6 +346,55 @@ struct Hit {
     id: u32,
 }
 
+/// Compare two hits' parent folder chains component-by-component `(folded, raw)`,
+/// expanding live delta shadow roots back through `snapshot.index` so delta entries
+/// under subdirectories sort identically to frozen entries in the same folder.
+fn compare_folder_hits(snapshot: &Snapshot, a: Hit, b: Hit) -> std::cmp::Ordering {
+    let chain = |hit: Hit| -> Vec<(bool, u32)> {
+        let mut out = Vec::new();
+        if !hit.delta {
+            let mut cur = snapshot.index.parent(hit.id);
+            while cur != ferrow_index::ROOT_PARENT {
+                out.push((false, cur));
+                cur = snapshot.index.parent(cur);
+            }
+        } else if let Some(live) = &snapshot.live {
+            let mut cur = live.delta.parent(hit.id);
+            while cur != ferrow_index::ROOT_PARENT {
+                let next = live.delta.parent(cur);
+                if next == ferrow_index::ROOT_PARENT
+                    && let Some(&base_dir) = live.shadow_base.get(&cur)
+                {
+                    let mut bcur = base_dir;
+                    while bcur != ferrow_index::ROOT_PARENT {
+                        out.push((false, bcur));
+                        bcur = snapshot.index.parent(bcur);
+                    }
+                    break;
+                }
+                out.push((true, cur));
+                cur = next;
+            }
+        }
+        out.reverse();
+        out
+    };
+    let ca = chain(a);
+    let cb = chain(b);
+    for (&(da, pa), &(db, pb)) in ca.iter().zip(cb.iter()) {
+        let ia = snapshot.index_of(Hit { delta: da, id: pa });
+        let ib = snapshot.index_of(Hit { delta: db, id: pb });
+        let o = ia
+            .folded_name(pa)
+            .cmp(ib.folded_name(pb))
+            .then_with(|| ia.name(pa).cmp(ib.name(pb)));
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    ca.len().cmp(&cb.len())
+}
+
 /// Search the snapshot, merging live changes into the frozen index's
 /// order. Returns the hits and the frozen search's status fields.
 fn snapshot_search(
@@ -415,6 +464,15 @@ fn snapshot_search(
             let o = by_name();
             return if descending { o.reverse() } else { o };
         }
+        if key == ferrow_query::SortKey::Folder {
+            let folder_ord = compare_folder_hits(snapshot, a, b);
+            return (if descending {
+                folder_ord.reverse()
+            } else {
+                folder_ord
+            })
+            .then_with(by_name);
+        }
         let value = |h: Hit, i: &Index| i.metadata_value(key, h.id);
         match (value(a, ia), value(b, ib)) {
             (Some(x), Some(y)) => {
@@ -478,6 +536,7 @@ const MAX_PAGE_ROWS: usize = 2_000;
 fn sort_key(sort: ferrow_ipc::Sort) -> ferrow_query::SortKey {
     match sort {
         ferrow_ipc::Sort::Name => ferrow_query::SortKey::Name,
+        ferrow_ipc::Sort::Folder => ferrow_query::SortKey::Folder,
         ferrow_ipc::Sort::Size => ferrow_query::SortKey::Size,
         ferrow_ipc::Sort::Modified => ferrow_query::SortKey::Modified,
         ferrow_ipc::Sort::Created => ferrow_query::SortKey::Created,
@@ -528,13 +587,7 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
                 Err(e) => return vec![bad_request(e.to_string())],
             };
             let options = SearchOptions {
-                sort: match sort {
-                    ferrow_ipc::Sort::Name => ferrow_query::SortKey::Name,
-                    ferrow_ipc::Sort::Size => ferrow_query::SortKey::Size,
-                    ferrow_ipc::Sort::Modified => ferrow_query::SortKey::Modified,
-                    ferrow_ipc::Sort::Created => ferrow_query::SortKey::Created,
-                    ferrow_ipc::Sort::Accessed => ferrow_query::SortKey::Accessed,
-                },
+                sort: sort_key(sort),
                 descending: flags & ferrow_ipc::protocol::QUERY_DESCENDING != 0,
                 limit: Some(if limit == 0 {
                     MAX_QUERY_RESULTS + 1
@@ -1142,6 +1195,7 @@ mod delta_search_tests {
                 delta: Arc::new(delta),
                 delta_allowed: Arc::new(delta_allowed),
                 overrides: Arc::new(Default::default()),
+                shadow_base: Arc::new([(shadow, root)].into_iter().collect()),
             })),
             mode: "live".into(),
             report: String::new(),
@@ -1190,6 +1244,15 @@ mod delta_search_tests {
             if key == SortKey::Name {
                 let o = by_name();
                 return if descending { o.reverse() } else { o };
+            }
+            if key == SortKey::Folder {
+                let folder_ord = compare_folder_hits(snapshot, a, b);
+                return (if descending {
+                    folder_ord.reverse()
+                } else {
+                    folder_ord
+                })
+                .then_with(by_name);
             }
             let value = |h: Hit, i: &Index| i.metadata_value(key, h.id);
             match (value(a, ia), value(b, ib)) {
@@ -1243,7 +1306,7 @@ mod delta_search_tests {
             // Metadata orders are built in the background on first use; a
             // search before they are ready falls back to name order, which
             // would compare a different path with itself.
-            for key in [SortKey::Size, SortKey::Modified] {
+            for key in [SortKey::Folder, SortKey::Size, SortKey::Modified] {
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
                 while snap.index.request_sort(key) != ferrow_index::SortStatus::Ready {
                     assert!(std::time::Instant::now() < until, "sort order never ready");
@@ -1255,6 +1318,8 @@ mod delta_search_tests {
                 for (sort, descending) in [
                     (SortKey::Name, false),
                     (SortKey::Name, true),
+                    (SortKey::Folder, false),
+                    (SortKey::Folder, true),
                     (SortKey::Size, false),
                     (SortKey::Size, true),
                     (SortKey::Modified, false),
@@ -1286,6 +1351,91 @@ mod delta_search_tests {
         assert!(
             compared > 4000 && mixed > compared / 4,
             "{mixed}/{compared}"
+        );
+    }
+
+    #[test]
+    fn folder_sort_merges_delta_entries_under_subdirectories_in_component_order() {
+        let base_b = IndexBuilder::new();
+        let root = base_b.add_root(b"C:", flags::DIR);
+        let d_app = base_b.add(root, b"app", flags::DIR);
+        let d_src = base_b.add(d_app, b"src", flags::DIR);
+        let d_bak = base_b.add(root, b"app-backup", flags::DIR);
+        let d_zzz = base_b.add(root, b"zzz", flags::DIR);
+        base_b.add(d_src, b"lib.rs", 0);
+        base_b.add(d_bak, b"old.zip", 0);
+        base_b.add(d_zzz, b"last.txt", 0);
+        let base = base_b.freeze();
+        base.request_sort(SortKey::Folder);
+        assert_eq!(
+            base.sort_ticket(SortKey::Folder)
+                .unwrap()
+                .wait_timeout(std::time::Duration::from_secs(2)),
+            ferrow_index::SortStatus::Ready
+        );
+
+        let delta_b = IndexBuilder::new();
+        let mut path = Vec::new();
+        base.path_bytes(d_src, &mut path);
+        let shadow_src = delta_b.add_root(&path, flags::DIR);
+        delta_b.add(shadow_src, b"a_new.rs", 0);
+        delta_b.add(shadow_src, b"z_new.rs", 0);
+        let delta = delta_b.freeze();
+
+        let allowed = vec![u64::MAX; base.len().div_ceil(64)];
+        let mut delta_allowed = vec![u64::MAX; delta.len().div_ceil(64)];
+        delta_allowed[shadow_src as usize / 64] &= !(1 << (shadow_src % 64));
+        let snap = Snapshot {
+            index: Arc::new(base),
+            live: Some(Arc::new(LiveView {
+                entries: 0,
+                allowed: Arc::new(allowed),
+                delta: Arc::new(delta),
+                delta_allowed: Arc::new(delta_allowed),
+                overrides: Arc::new(Default::default()),
+                shadow_base: Arc::new([(shadow_src, d_src)].into_iter().collect()),
+            })),
+            mode: "live".into(),
+            report: String::new(),
+        };
+
+        let query = Query::parse(".rs|.zip|.txt").unwrap();
+        let (hits, _) = snapshot_search(
+            &snap,
+            &query,
+            &SearchOptions {
+                sort: SortKey::Folder,
+                descending: false,
+                ..Default::default()
+            },
+        );
+        let names: Vec<String> = hits
+            .iter()
+            .map(|&h| String::from_utf8_lossy(snap.index_of(h).name(h.id)).into_owned())
+            .collect();
+        // C:\app\src (a_new.rs, lib.rs, z_new.rs) must come BEFORE C:\app-backup and C:\zzz.
+        assert_eq!(
+            names,
+            vec!["a_new.rs", "lib.rs", "z_new.rs", "old.zip", "last.txt"]
+        );
+
+        let (desc_hits, _) = snapshot_search(
+            &snap,
+            &query,
+            &SearchOptions {
+                sort: SortKey::Folder,
+                descending: true,
+                ..Default::default()
+            },
+        );
+        let desc_names: Vec<String> = desc_hits
+            .iter()
+            .map(|&h| String::from_utf8_lossy(snap.index_of(h).name(h.id)).into_owned())
+            .collect();
+        // Descending folders, ascending names within C:\app\src.
+        assert_eq!(
+            desc_names,
+            vec!["last.txt", "old.zip", "a_new.rs", "lib.rs", "z_new.rs"]
         );
     }
 }

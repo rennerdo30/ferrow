@@ -236,7 +236,8 @@ impl FerrowApp {
                 } else {
                     self.settings.sort = key;
                     // Dates and sizes are most useful newest/largest first.
-                    self.settings.sort_descending = key != SortChoice::Name;
+                    self.settings.sort_descending =
+                        !matches!(key, SortChoice::Name | SortChoice::Folder);
                 }
                 sort_changed = true;
             }

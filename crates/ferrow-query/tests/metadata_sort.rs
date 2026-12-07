@@ -411,3 +411,162 @@ fn descending_equal_and_unknown_groups_cross_chunk_boundaries() {
         );
     }
 }
+
+#[test]
+fn folder_sort_matches_component_path_oracle_ascending_and_descending() {
+    use ferrow_index::{flags, fold_name};
+
+    let b = IndexBuilder::new(); // core-only: Folder sort needs no optional metadata columns
+    let root_c = b.add_root(b"C:\\", flags::DIR);
+    let root_d = b.add_root(b"D:\\", flags::DIR);
+    let d_app = b.add(root_c, b"app", flags::DIR);
+    let d_app_src = b.add(d_app, b"src", flags::DIR);
+    let d_app_bak = b.add(root_c, b"app-backup", flags::DIR);
+    let d_app_old = b.add(root_c, b"App_Old", flags::DIR);
+    let d_empty = b.add(root_d, b"empty", flags::DIR);
+    let _ = d_empty;
+    let d_work = b.add(root_d, b"work", flags::DIR);
+
+    for (parent, name) in [
+        (root_c, "z_root.txt"),
+        (root_c, "a_root.txt"),
+        (d_app, "Cargo.toml"),
+        (d_app, "readme.md"),
+        (d_app_src, "main.rs"),
+        (d_app_src, "lib.rs"),
+        (d_app_bak, "old.zip"),
+        (d_app_old, "notes.txt"),
+        (d_app_old, "Alpha.txt"),
+        (d_work, "plan.md"),
+        (d_work, "budget.xlsx"),
+    ] {
+        b.add(parent, name.as_bytes(), 0);
+    }
+    let index = b.freeze();
+    assert_eq!(
+        index.request_sort(SortKey::Folder),
+        ferrow_query::SortStatus::Pending
+    );
+    assert_eq!(
+        index
+            .sort_ticket(SortKey::Folder)
+            .unwrap()
+            .wait_timeout(std::time::Duration::from_secs(2)),
+        ferrow_query::SortStatus::Ready
+    );
+
+    let folder_key = |id: u32| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut chain = Vec::new();
+        let mut cur = index.parent(id);
+        while cur != ROOT_PARENT {
+            let mut folded = Vec::new();
+            fold_name(index.name(cur), &mut folded);
+            chain.push((folded, index.name(cur).to_vec()));
+            cur = index.parent(cur);
+        }
+        chain.reverse();
+        chain
+    };
+    let name_key = |id: u32| -> (Vec<u8>, Vec<u8>, u32) {
+        (index.folded_name(id).to_vec(), index.name(id).to_vec(), id)
+    };
+
+    for descending in [false, true] {
+        let mut expected: Vec<u32> = (0..index.len() as u32).collect();
+        expected.sort_by(|&a, &b| {
+            let fo = folder_key(a).cmp(&folder_key(b));
+            (if descending { fo.reverse() } else { fo }).then_with(|| name_key(a).cmp(&name_key(b)))
+        });
+        let result = search(
+            &index,
+            &Query::default(),
+            &SearchOptions {
+                sort: SortKey::Folder,
+                descending,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.sort_status, ferrow_query::SortStatus::Ready);
+        assert_eq!(result.sort_unavailable, None);
+        assert_eq!(result.hits, expected, "descending={descending}");
+    }
+}
+
+#[test]
+fn parallel_radix_sort_matches_oracle_with_overflows_and_unknowns() {
+    let n = 70_000usize;
+    let b = IndexBuilder::with_columns(ColumnSet::DEFAULT);
+    let mut rows = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = format!("f-{:05}-{}", n - i, i % 7);
+        let size = match i % 13 {
+            0 => None,
+            1 => Some((1u64 << 40) - 1), // exact packed MAX (non-overflow)
+            2 => Some((1u64 << 40) + i as u64), // positive overflow
+            3 => Some(u64::MAX - (i % 5) as u64),
+            _ => Some(((i as u64).wrapping_mul(2654435761)) & ((1 << 40) - 1)),
+        };
+        let modified = match i % 11 {
+            0 => None,
+            1 => Some(-(i as i64) * 10_000_000 - 1), // negative overflow
+            2 => Some(i64::MIN),
+            3 => Some(u32::MAX as i64 * 10_000_000), // exact packed MAX
+            4 => Some((u32::MAX as i64 + 10 + (i % 7) as i64) * 10_000_000), // positive overflow
+            _ => Some((((i as u64).wrapping_mul(1103515245)) % 1_000_000_000) as i64 * 10_000_000),
+        };
+        let meta = EntryMetadata {
+            size,
+            modified,
+            ..Default::default()
+        };
+        let id = b.add_with_metadata(ROOT_PARENT, name.as_bytes(), 0, meta);
+        rows.push((id, name, meta));
+    }
+    let index = b.freeze();
+    for key in [SortKey::Size, SortKey::Modified] {
+        index.request_sort(key);
+        assert_eq!(
+            index
+                .sort_ticket(key)
+                .unwrap()
+                .wait_timeout(std::time::Duration::from_secs(10)),
+            ferrow_query::SortStatus::Ready
+        );
+        for descending in [false, true] {
+            let mut expected: Vec<u32> = (0..n as u32).collect();
+            expected.sort_by(|&a, &b| {
+                let va = index.metadata_value(key, a);
+                let vb = index.metadata_value(key, b);
+                let ord = match (va, vb) {
+                    (Some(x), Some(y)) => {
+                        if descending {
+                            y.cmp(&x)
+                        } else {
+                            x.cmp(&y)
+                        }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                ord.then_with(|| {
+                    index
+                        .folded_name(a)
+                        .cmp(index.folded_name(b))
+                        .then_with(|| index.name(a).cmp(index.name(b)))
+                        .then_with(|| a.cmp(&b))
+                })
+            });
+            let result = search(
+                &index,
+                &Query::default(),
+                &SearchOptions {
+                    sort: key,
+                    descending,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.hits, expected, "key={key:?} descending={descending}");
+        }
+    }
+}
