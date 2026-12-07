@@ -17,6 +17,7 @@ mod metadata;
 pub mod osname;
 pub mod persist;
 pub mod store;
+mod trigram;
 pub use build::{DEFAULT_SPILL_BUDGET, FileFreezeError, FileFreezeTimings, FileTarget};
 pub use metadata::{
     ColumnSet, EntryMetadata, MetadataOrder, SortKey, SortStatus, SortTicket, metadata_timestamp,
@@ -24,6 +25,10 @@ pub use metadata::{
 };
 use metadata::{FolderOrder, MetadataColumns, ShardMeta};
 use store::Col;
+use trigram::TrigramSlot;
+pub use trigram::{
+    TRIGRAM_BLOCK, TRIGRAM_BUCKETS, TRIGRAM_MIN_ENTRIES, TrigramIndex, trigram_bucket,
+};
 
 pub use persist::{LoadError, LoadTimings, MetadataLoad, SaveError, VERIFY_BUFFER, Verified};
 
@@ -84,6 +89,7 @@ pub fn fold_name(name: &[u8], out: &mut Vec<u8>) {
 #[derive(Debug)]
 pub struct Index {
     metadata: MetadataColumns,
+    trigrams: Arc<TrigramSlot>,
     folder_order: Arc<FolderOrder>,
     parent: Arc<Col<u32>>,
     name_off: Col<u32>,
@@ -98,6 +104,7 @@ pub struct Index {
 
 impl Drop for Index {
     fn drop(&mut self) {
+        self.trigrams.retire();
         self.folder_order.retire();
     }
 }
@@ -243,6 +250,66 @@ impl Index {
         &self.folded_arena[off..off + self.name_len[i] as usize]
     }
 
+    /// Raw packed name-offset column (entry `id` starts at `name_offsets()[id]`).
+    #[inline]
+    pub fn name_offsets(&self) -> &[u32] {
+        &self.name_off
+    }
+
+    /// Raw packed name-length column (entry `id` has length `name_lengths()[id]`).
+    #[inline]
+    pub fn name_lengths(&self) -> &[u16] {
+        &self.name_len
+    }
+
+    /// Contiguous case-folded name arena (all names packed in id order).
+    #[inline]
+    pub fn folded_arena(&self) -> &[u8] {
+        &self.folded_arena
+    }
+
+    /// Contiguous raw name arena (all names packed in id order).
+    #[inline]
+    pub fn raw_arena(&self) -> &[u8] {
+        &self.arena
+    }
+
+    /// Return the block-level trigram index if already built.
+    #[inline]
+    pub fn trigrams_if_ready(&self) -> Option<&TrigramIndex> {
+        self.trigrams.get_if_ready()
+    }
+
+    /// Return the block-level trigram index, building it on demand if not yet
+    /// built and not cancelled. Never blocks if another thread is building it.
+    pub fn trigrams_or_build(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<&TrigramIndex> {
+        self.trigrams
+            .get_or_build(&self.name_off, &self.name_len, &self.folded_arena, cancel)
+    }
+
+    /// Cancel any in-flight background trigram warmup for this index.
+    pub fn retire_trigrams(&self) {
+        self.trigrams.retire();
+    }
+
+    /// Warm the block-level trigram index on a background thread so early
+    /// selective queries hit the ready trigram index immediately.
+    pub fn warm_trigrams_background(self: &Arc<Self>) {
+        if self.len() < TRIGRAM_MIN_ENTRIES || !self.trigrams.is_unbuilt_and_active() {
+            return;
+        }
+        let idx = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("ferrow-trigrams".into())
+            .spawn(move || {
+                idx.trigrams
+                    .build_background(&idx.name_off, &idx.name_len, &idx.folded_arena);
+            });
+    }
+
     /// Entry ids in name-sort order (folded name, then raw name, then id).
     pub fn sorted(&self) -> &[u32] {
         &self.sorted
@@ -289,6 +356,7 @@ impl Index {
             + self.arena.heap_bytes()
             + self.folded_arena.heap_bytes()
             + self.sorted.heap_bytes()
+            + self.trigrams.heap_bytes()
             + self.folder_order.heap_bytes()
             + self.metadata.heap_bytes()
             + std::mem::size_of::<Vec<u32>>()
@@ -305,6 +373,7 @@ impl Index {
             + self.arena.mapped_bytes()
             + self.folded_arena.mapped_bytes()
             + self.sorted.mapped_bytes()
+            + self.trigrams.mapped_bytes()
             + self.folder_order.mapped_bytes()
             + self.metadata.mapped_bytes()
     }
@@ -320,6 +389,7 @@ impl Index {
     pub(crate) fn use_scratch_beside(&self, path: &std::path::Path) {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             self.metadata.set_scratch_dir(dir);
+            self.trigrams.set_scratch_dir(dir);
             self.folder_order.set_scratch_dir(dir);
         }
     }
@@ -344,6 +414,7 @@ impl Index {
             ("name_arena".into(), self.arena.heap_bytes()),
             ("folded_arena".into(), self.folded_arena.heap_bytes()),
             ("name_order".into(), self.sorted.heap_bytes()),
+            ("trigrams".into(), self.trigrams.heap_bytes()),
             ("folder_order".into(), self.folder_order.heap_bytes()),
         ];
         let mut columns = Vec::new();
@@ -415,6 +486,7 @@ impl Index {
     pub(crate) fn from_columns(c: OwnedColumns) -> Index {
         Index {
             metadata: MetadataColumns::default(),
+            trigrams: Arc::new(TrigramSlot::default()),
             folder_order: Arc::new(FolderOrder::default()),
             parent: Arc::new(c.parent),
             name_off: c.name_off,
@@ -729,6 +801,7 @@ impl IndexBuilder {
         let metadata_sort = std::time::Duration::ZERO;
         let index = Index {
             metadata,
+            trigrams: Arc::new(TrigramSlot::default()),
             folder_order: Arc::new(FolderOrder::default()),
             parent: Arc::new(parent.into()),
             name_off: name_off.into(),
