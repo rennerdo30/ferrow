@@ -306,14 +306,15 @@ impl TrigramSlot {
         }
     }
 
-    /// Build sequentially using the slot's own retirement flag (for background
-    /// warmup without competing with the global Rayon query pool).
+    /// Build using the slot's own retirement flag (for background warmup).
+    /// Runs in parallel so warmup finishes quickly after daemon startup instead
+    /// of lingering on a single core during early interactive queries.
     pub(crate) fn build_background(
         self: &Arc<Self>,
         name_off: &[u32],
         name_len: &[u16],
         folded_arena: &[u8],
     ) {
-        let _ = self.get_or_build_mode(name_off, name_len, folded_arena, &self.retired, false);
+        let _ = self.get_or_build_mode(name_off, name_len, folded_arena, &self.retired, true);
     }
 }
