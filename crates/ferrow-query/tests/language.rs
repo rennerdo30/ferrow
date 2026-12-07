@@ -785,7 +785,10 @@ fn implicit_path_separators_forward_slashes_and_doublestar_globs() {
     assert_eq!(
         par,
         vec!["README.md", "foo.md", "myfoo.md", "notes.txt", "sub"]
+    );
+}
 
+#[test]
 fn trigram_arena_and_fast_path_parent_match_oracle_above_threshold() {
     use ferrow_query::{CancelToken, count};
     let index = ferrow_fixture::generate(70_000, 99);
