@@ -84,7 +84,33 @@ fn ascii_lower_if_needed(bytes: &[u8], case_sensitive: bool) -> std::borrow::Cow
 
 fn term_trigrams(p: &Prepared) -> Option<TrigramPlan> {
     let t = &p.term;
-    if t.negated || t.path {
+    if t.negated {
+        return None;
+    }
+    if t.path {
+        // For path wildcards like `E:/CAD/inspect/**/*.md`, any trailing
+        // separator-free ASCII suffix (`".md"`) must also be a suffix of the
+        // entry's basename, letting the trigram index skip non-matching blocks.
+        if matches!(t.pattern, Pattern::Wildcard) {
+            let sep = std::path::MAIN_SEPARATOR as u8;
+            let suffix = p
+                .needle
+                .rsplit(|b| *b == b'*' || *b == b'?')
+                .next()
+                .unwrap_or_default();
+            let tail = suffix.rsplit(|&b| b == sep).next().unwrap_or_default();
+            if tail.len() >= 2 && tail.is_ascii() {
+                let lower = tail.to_ascii_lowercase();
+                let mut buckets = Vec::new();
+                buckets.push(trigram_bucket(
+                    lower[lower.len() - 2],
+                    lower[lower.len() - 1],
+                    0,
+                ));
+                push_trigrams(&lower, &mut buckets);
+                return finalize_buckets(buckets);
+            }
+        }
         return None;
     }
     match &t.pattern {
@@ -256,6 +282,7 @@ struct Prepared {
     needle: Vec<u8>,
     finder: memmem::Finder<'static>,
     pieces: Vec<memmem::Finder<'static>>,
+    has_doublestar_sep: bool,
     extensions: Extensions,
     /// For `Filter::Parent`: exact directory ids matching `needle` (resolved
     /// once via binary search on `index.sorted()` when ASCII-safe).
@@ -307,7 +334,11 @@ fn pack(ext: &[u8]) -> Option<u64> {
 impl Prepared {
     fn new(term: &Term) -> Self {
         let needle = folded(term.text.as_bytes(), term.case_sensitive);
-        let pieces = if matches!(term.pattern, Pattern::Wildcard) {
+        let sep = std::path::MAIN_SEPARATOR as u8;
+        let has_doublestar_sep = term.path
+            && matches!(term.pattern, Pattern::Wildcard)
+            && has_doublestar_dir(&needle, sep);
+        let pieces = if matches!(term.pattern, Pattern::Wildcard) && !has_doublestar_sep {
             needle
                 .split(|b| *b == b'*' || *b == b'?')
                 .filter(|p| !p.is_empty())
@@ -331,6 +362,7 @@ impl Prepared {
             needle,
             finder,
             pieces,
+            has_doublestar_sep,
             extensions: match &term.pattern {
                 Pattern::Filter(Filter::Extension(exts)) => Extensions::new(
                     exts.iter()
@@ -343,6 +375,16 @@ impl Prepared {
         }
     }
     fn text_match(&self, hay: &[u8], cancel: &CancelToken) -> bool {
+        let mut scratch = Vec::new();
+        self.text_match_with_buf(hay, &mut scratch, cancel)
+    }
+
+    fn text_match_with_buf(
+        &self,
+        hay: &[u8],
+        glob_buf: &mut Vec<bool>,
+        cancel: &CancelToken,
+    ) -> bool {
         match &self.term.pattern {
             Pattern::Literal => self.finder.find(hay).is_some(),
             Pattern::Wildcard => {
@@ -356,7 +398,22 @@ impl Prepared {
                     .rsplit(|b| *b == b'*' || *b == b'?')
                     .next()
                     .unwrap_or_default();
-                if !hay.starts_with(prefix) || !hay.ends_with(suffix) {
+                if !hay.starts_with(prefix) {
+                    return false;
+                }
+                if self.has_doublestar_sep {
+                    let sep = std::path::MAIN_SEPARATOR as u8;
+                    let suffix_check = if suffix.first() == Some(&sep) {
+                        &suffix[1..]
+                    } else {
+                        suffix
+                    };
+                    if !hay.ends_with(suffix_check) {
+                        return false;
+                    }
+                    return glob_path(&self.needle, hay, sep, glob_buf, cancel);
+                }
+                if !hay.ends_with(suffix) {
                     return false;
                 }
                 let mut at = 0;
@@ -409,6 +466,7 @@ pub(crate) struct Scratch {
     chain: Vec<u32>,
     ready: Option<u32>,
     dir_cache: Option<Box<[DirCacheSlot; DIR_CACHE_SIZE]>>,
+    glob_buf: Vec<bool>,
 }
 
 #[inline]
@@ -1114,7 +1172,7 @@ impl GeneralMatcher {
                 } else {
                     index.folded_name(id)
                 };
-                p.text_match(hay, cancel)
+                p.text_match_with_buf(hay, &mut s.glob_buf, cancel)
             }
         }
     }
@@ -1166,6 +1224,92 @@ fn glob(pattern: &[u8], hay: &[u8], cancel: &CancelToken) -> bool {
         p += 1;
     }
     p == pattern.len()
+}
+
+fn is_doublestar_dir_at(pattern: &[u8], i: usize, sep: u8) -> bool {
+    (i == 0 || pattern[i - 1] == sep) && pattern.get(i..i + 3) == Some(&[b'*', b'*', sep])
+}
+
+fn has_doublestar_dir(pattern: &[u8], sep: u8) -> bool {
+    (0..pattern.len()).any(|i| is_doublestar_dir_at(pattern, i, sep))
+}
+
+/// Bounded O(|pattern| * |hay|) NFA glob matcher supporting `**<sep>` as
+/// zero-or-more directory segments (e.g. `E:\CAD\inspect\**\*.md` matching
+/// both `E:\CAD\inspect\README.md` and `E:\CAD\inspect\a\b\README.md`, while
+/// `E:\CAD\inspect\**\foo.md` does not match `E:\CAD\inspect\myfoo.md`).
+fn glob_path(
+    pattern: &[u8],
+    hay: &[u8],
+    sep: u8,
+    buf: &mut Vec<bool>,
+    cancel: &CancelToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let m = pattern.len() + 1;
+    // Flat 5-slot ring buffer accommodates UTF-8 `?` widths 1..=4 without
+    // colliding with the current row (`(h + w) % 5 != h % 5` for `1 <= w <= 4`).
+    buf.clear();
+    buf.resize(5 * m, false);
+    buf[0] = true;
+
+    let close = |states: &mut [bool]| {
+        for i in 0..pattern.len() {
+            if !states[i] {
+                continue;
+            }
+            if pattern[i] == b'*' {
+                states[i + 1] = true;
+                if is_doublestar_dir_at(pattern, i, sep) {
+                    // `**/` at start or after `/` can match zero directories.
+                    states[i + 3] = true;
+                }
+            }
+        }
+    };
+
+    for h in 0..hay.len() {
+        if h.is_multiple_of(256) && cancel.is_cancelled() {
+            return false;
+        }
+        let cur_off = (h % 5) * m;
+        close(&mut buf[cur_off..cur_off + m]);
+        let next1_off = ((h + 1) % 5) * m;
+        let byte = hay[h];
+        let mut char_w: Option<Option<usize>> = None;
+        for i in 0..pattern.len() {
+            if !buf[cur_off + i] {
+                continue;
+            }
+            match pattern[i] {
+                b'*' => {
+                    // The first `*` of `**/` only branches via epsilon to 0-dir
+                    // (`i + 3`) or 1+-dir (`i + 1`); only the second `*` loops
+                    // so 1+-dir paths must still match the trailing separator.
+                    if !is_doublestar_dir_at(pattern, i, sep) {
+                        buf[next1_off + i] = true;
+                    }
+                }
+                b'?' => {
+                    let w = *char_w.get_or_insert_with(|| width(&hay[h..]));
+                    if let Some(w) = w {
+                        buf[((h + w) % 5) * m + i + 1] = true;
+                    }
+                }
+                b if b == byte => {
+                    buf[next1_off + i + 1] = true;
+                }
+                _ => {}
+            }
+        }
+        buf[cur_off..cur_off + m].fill(false);
+    }
+
+    let last_off = (hay.len() % 5) * m;
+    close(&mut buf[last_off..last_off + m]);
+    buf[last_off + pattern.len()]
 }
 
 /// Positive matching name ranges for visible rows. Path/filter/NOT terms

@@ -721,6 +721,90 @@ fn wholeword_regex_accepts_previously_valid_nesting() {
 }
 
 #[test]
+fn implicit_path_separators_forward_slashes_and_doublestar_globs() {
+    let b = IndexBuilder::new();
+    let root = if cfg!(windows) {
+        b.add_root(b"E:", flags::DIR)
+    } else {
+        b.add_root(b"/E", flags::DIR)
+    };
+    let cad = b.add(root, b"CAD", flags::DIR);
+    let inspect = b.add(cad, b"inspect", flags::DIR);
+    let sub = b.add(inspect, b"sub", flags::DIR);
+    let deep = b.add(sub, b"deep", flags::DIR);
+    let inspector = b.add(cad, b"inspector", flags::DIR);
+
+    b.add(inspect, b"README.md", 0);
+    b.add(inspect, b"foo.md", 0);
+    b.add(inspect, b"myfoo.md", 0);
+    b.add(inspect, b"notes.txt", 0);
+    b.add(sub, b"sub.md", 0);
+    b.add(sub, b"foo.md", 0);
+    b.add(sub, b"myfoo.md", 0);
+    b.add(deep, "🚀a.md".as_bytes(), 0);
+    b.add(inspector, b"outside.md", 0);
+    let index = b.freeze();
+
+    let prefix = if cfg!(windows) { "E:" } else { "/E" };
+
+    // 1. Implicit path: + forward slashes + **/*.md (matches direct child and nested).
+    let mut got = names(&index, &format!("{prefix}/CAD/inspect/**/*.md"));
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "README.md",
+            "foo.md",
+            "foo.md",
+            "myfoo.md",
+            "myfoo.md",
+            "sub.md",
+            "🚀a.md",
+        ]
+    );
+
+    // 2. **/ exact filename must NOT match suffix-only filenames like myfoo.md.
+    let exact = names(&index, &format!("{prefix}/CAD/inspect/**/foo.md"));
+    assert_eq!(exact, vec!["foo.md", "foo.md"]);
+
+    // 3. 4-byte UTF-8 `?` inside **/ path glob.
+    let utf8 = names(&index, &format!("{prefix}/CAD/inspect/**/?a.md"));
+    assert_eq!(utf8, vec!["🚀a.md"]);
+
+    // 4. Leading **/*.md matches all markdown files across the tree.
+    let all_md = names(&index, "**/*.md");
+    assert_eq!(all_md.len(), 8);
+
+    // 5. Implicit literal path substring with forward slashes (no wildcards).
+    let lit = names(&index, &format!("{prefix}/CAD/inspect/sub/"));
+    assert_eq!(lit.len(), 5); // sub/deep, sub/sub.md, sub/foo.md, sub/myfoo.md, sub/deep/🚀a.md
+
+    // 6. Forward slashes in parent: filter.
+    let mut par = names(&index, &format!("parent:{prefix}/CAD/inspect"));
+    par.sort();
+    assert_eq!(
+        par,
+        vec!["README.md", "foo.md", "myfoo.md", "notes.txt", "sub"]
+    );
+
+    // 7. Repeated **/ segments and leading **/ partial-filename rejection.
+    assert_eq!(
+        names(&index, &format!("{prefix}/CAD/inspect/**/**/foo.md")),
+        vec!["foo.md", "foo.md"]
+    );
+    assert_eq!(names(&index, "**/foo.md"), vec!["foo.md", "foo.md"]);
+
+    // 8. Quoted path term, regex untouched, and highlight_ranges skips implicit path terms.
+    let quoted_q = Query::parse(&format!("\"{prefix}/CAD/inspect\"")).unwrap();
+    assert!(quoted_q.terms[0].path);
+    assert!(ferrow_query::highlight_ranges(&quoted_q, b"inspect").is_empty());
+
+    let regex_q = Query::parse("regex:a/b").unwrap();
+    assert!(!regex_q.terms[0].path);
+    assert_eq!(regex_q.terms[0].text, "a/b");
+}
+
+#[test]
 fn trigram_arena_and_fast_path_parent_match_oracle_above_threshold() {
     use ferrow_query::{CancelToken, count};
     let index = ferrow_fixture::generate(70_000, 99);

@@ -464,10 +464,29 @@ impl Parser<'_> {
                 self.at += 1;
             }
         }
-        let text = self.input[value_start..self.at].to_string();
+        let raw = self.input[value_start..self.at].to_string();
         if quoted {
             self.at += 1;
         }
+        // A path separator in a non-filter, non-regex term implies full-path
+        // matching (e.g. `E:/CAD/inspect/**/*.md` or `src/main.rs`), matching
+        // Everything's behavior. On Windows, normalize `/` to `\` in path and
+        // `parent:` terms so forward-slash queries match backslash paths.
+        if filter.is_none() && !regex {
+            let has_sep = if cfg!(windows) {
+                raw.contains(['/', '\\'])
+            } else {
+                raw.contains('/')
+            };
+            if has_sep {
+                path = true;
+            }
+        }
+        let text = if cfg!(windows) && ((path && !regex) || filter == Some("parent:")) {
+            raw.replace('/', "\\")
+        } else {
+            raw
+        };
         let kind_term = kind.map(|(name, exts)| Term {
             text: name.trim_end_matches(':').to_string(),
             negated: false,
