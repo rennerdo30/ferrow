@@ -689,6 +689,7 @@ pub fn compact_and_publish(
 /// The metadata sort orders `index` has prepared.
 pub fn ready_sorts(index: &Index) -> Vec<SortKey> {
     [
+        SortKey::Folder,
         SortKey::Size,
         SortKey::Modified,
         SortKey::Created,
@@ -846,6 +847,9 @@ pub struct LiveView {
     pub delta_allowed: Arc<Vec<u64>>,
     /// Fresh metadata of frozen folders whose size or dates changed.
     pub overrides: Arc<HashMap<u32, EntryMetadata>>,
+    /// Maps each shadow root id in `delta` back to the `base` directory id it
+    /// shadows, so folder-order merging expands delta parents through `base`.
+    pub shadow_base: Arc<HashMap<u32, u32>>,
     /// Entries a search can return in total.
     pub entries: usize,
 }
@@ -2818,12 +2822,17 @@ impl Live {
             delta_allowed[*id as usize / 64] &= !(1 << (id % 64));
         }
         let shown_delta = delta.len() - shadow_ids.len();
+        let shadow_base: HashMap<u32, u32> = shadows
+            .into_iter()
+            .map(|(base_id, delta_id)| (delta_id, base_id))
+            .collect();
         LiveView {
             entries: base_shown + shown_delta,
             allowed: Arc::new(allowed),
             delta: Arc::new(delta),
             delta_allowed: Arc::new(delta_allowed),
             overrides: Arc::new(self.overrides.clone()),
+            shadow_base: Arc::new(shadow_base),
         }
     }
 }
@@ -4925,6 +4934,7 @@ mod tests {
                     delta: Arc::new(IndexBuilder::new().freeze()),
                     delta_allowed: Arc::new(Vec::new()),
                     overrides: Arc::new(HashMap::new()),
+                    shadow_base: Arc::new(HashMap::new()),
                     entries: fresh.len(),
                 };
                 assert_eq!(listing(&fresh, &none), shown, "fresh scan, seed {seed}");
@@ -6093,6 +6103,7 @@ mod tests {
                     delta: Arc::new(IndexBuilder::new().freeze()),
                     delta_allowed: Arc::new(Vec::new()),
                     overrides: Arc::new(HashMap::new()),
+                    shadow_base: Arc::new(HashMap::new()),
                     entries: fresh.len(),
                 };
                 assert_eq!(

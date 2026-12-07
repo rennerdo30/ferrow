@@ -34,7 +34,7 @@ ferrow - find any file by name, as fast as you type
 Usage:
   ferrow index <root>... [--exclude <path>]... [--follow-symlinks] [--out <file>]
   ferrow search <query> [--index <file>] [--limit N] [--json | --null] [--count]
-  Search options: --sort name|size|modified|created|accessed --desc
+  Search options: --sort name|folder|size|modified|created|accessed --desc
                   --columns path,size,modified,created,accessed,attributes
   Index options: --index-columns none|size,modified,created,accessed,attributes
   Times in output are signed 100 ns ticks since 1970-01-01 UTC.
@@ -211,11 +211,16 @@ fn parse_args(rest: &[std::ffi::OsString]) -> Result<Args, String> {
             b"--sort" => {
                 args.sort = match take_value(&mut i)?.to_str() {
                     Some("name") => SortKey::Name,
+                    Some("folder") => SortKey::Folder,
                     Some("size") => SortKey::Size,
                     Some("modified") => SortKey::Modified,
                     Some("created") => SortKey::Created,
                     Some("accessed") => SortKey::Accessed,
-                    _ => return Err("--sort needs name|size|modified|created|accessed".into()),
+                    _ => {
+                        return Err(
+                            "--sort needs name|folder|size|modified|created|accessed".into()
+                        );
+                    }
                 };
             }
             b"--desc" => args.descending = true,
@@ -624,6 +629,7 @@ fn cmd_search(args: Args) -> Result<(), String> {
         let limit = u32::try_from(args.limit.unwrap_or(0)).unwrap_or(u32::MAX);
         let sort = match args.sort {
             SortKey::Name => ferrow_ipc::Sort::Name,
+            SortKey::Folder => ferrow_ipc::Sort::Folder,
             SortKey::Size => ferrow_ipc::Sort::Size,
             SortKey::Modified => ferrow_ipc::Sort::Modified,
             SortKey::Created => ferrow_ipc::Sort::Created,

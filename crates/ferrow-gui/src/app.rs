@@ -459,11 +459,11 @@ impl FerrowApp {
                     sort_pending,
                     sort_unavailable,
                 } => {
-                    self.sort_pending = sort_pending;
-                    self.sort_unavailable = sort_unavailable;
                     if generation < self.shown_generation {
                         continue;
                     }
+                    self.sort_pending = sort_pending;
+                    self.sort_unavailable = sort_unavailable;
                     if generation > self.shown_generation {
                         if self.refreshing {
                             // The same query after a live change: keep
