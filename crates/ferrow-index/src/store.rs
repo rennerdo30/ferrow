@@ -38,6 +38,8 @@ unsafe impl Plain for u16 {}
 unsafe impl Plain for u32 {}
 // SAFETY: as above.
 unsafe impl Plain for u64 {}
+// SAFETY: fixed array of `u64` (size 16, align 8, no padding, any bit pattern valid).
+unsafe impl Plain for [u64; 2] {}
 
 /// The bytes of a slice of plain values (little-endian on every supported
 /// target), for writing a column to a file without a per-value encode.

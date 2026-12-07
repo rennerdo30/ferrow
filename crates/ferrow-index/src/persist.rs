@@ -185,6 +185,7 @@ impl std::error::Error for LoadError {}
 
 // IEEE CRC-32, unchanged on disk. crc32fast (MIT OR Apache-2.0)
 // selects hardware acceleration when available, with a portable fallback.
+#[cfg(test)]
 fn crc32(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }
@@ -895,7 +896,7 @@ fn read_metadata(
     timings.metadata_checksum = timings.checksum;
     let t = Instant::now();
     let mut at = 0;
-    let columns = MetadataColumns::read(&bytes, &mut at, n, set, None).and_then(|columns| {
+    let columns = MetadataColumns::read(&bytes, &mut at, n, set, None, true).and_then(|columns| {
         if at == bytes.len() {
             Ok(columns)
         } else {
@@ -1079,7 +1080,8 @@ fn stream_sections<R: std::io::Read>(
                     let bytes = serial.unwrap_or_default();
                     let t = Instant::now();
                     let mut at = 0;
-                    let metadata = MetadataColumns::read(&bytes, &mut at, n, header.columns, None)?;
+                    let metadata =
+                        MetadataColumns::read(&bytes, &mut at, n, header.columns, None, true)?;
                     if at != bytes.len() {
                         return Err(LoadError::Corrupt("unexpected metadata bytes"));
                     }
@@ -1181,7 +1183,7 @@ fn from_bytes_with(
     };
     if check == Check::Full {
         let t = Instant::now();
-        let sum_ok = crc32(&data[CHECKSUM_START..]) == header.checksum;
+        let sum_ok = crate::build::crc_parallel(&data[CHECKSUM_START..]) == header.checksum;
         timings.checksum += t.elapsed();
         if !sum_ok {
             return Err(LoadError::ChecksumMismatch);
@@ -1189,12 +1191,42 @@ fn from_bytes_with(
     }
 
     let t = Instant::now();
-    let parts = read_sections(data, map, &header)?;
+    let parts = read_sections(data, map, &header, check == Check::Full)?;
     timings.decode += t.elapsed();
     match check {
         Check::Full => validate(parts, timings),
         Check::Trusted => Ok(assemble(parts)),
     }
+}
+
+/// Fast-path map of an ACL-protected v4 index file previously written and
+/// checksummed by Ferrow itself. Validates header magic, version >= 4, exact
+/// file length, section offsets/alignment and zero padding without faulting
+/// payload pages off disk; callers should still verify the checksum in the
+/// background with [`verify_file`].
+pub(crate) fn load_trusted(path: &Path) -> Result<Index, LoadError> {
+    let map = crate::store::map_file(path).map_err(LoadError::Io)?;
+    let header = parse_header(&map)?;
+    if header.version < 4 {
+        return Err(LoadError::UnsupportedVersion(header.version));
+    }
+    let expected = expected_len(
+        header.entry_count,
+        header.arena_len,
+        header.metadata_len,
+        header.header_len,
+        header.version,
+    );
+    if (map.len() as u64) < expected {
+        return Err(LoadError::Truncated);
+    }
+    if (map.len() as u64) > expected {
+        return Err(LoadError::Corrupt("unexpected trailing bytes"));
+    }
+    let mut index = assemble(read_sections(&map, Some(&map), &header, false)?);
+    index.file_checksum = Some(header.checksum);
+    index.use_scratch_beside(path);
+    Ok(index)
 }
 
 /// Decode (or, with `map`, point at) every section of `data`, whose length
@@ -1203,6 +1235,7 @@ fn read_sections(
     data: &[u8],
     map: Option<&std::sync::Arc<memmap2::Mmap>>,
     header: &Header,
+    validate: bool,
 ) -> Result<Parts, LoadError> {
     let n = header.entry_count as usize;
     let arena_len = header.arena_len as usize;
@@ -1240,7 +1273,7 @@ fn read_sections(
             sorted = read_u32s(data, &mut at, n)?.into();
         }
     }
-    let metadata = MetadataColumns::read(data, &mut at, n, header.columns, map)?;
+    let metadata = MetadataColumns::read(data, &mut at, n, header.columns, map, validate)?;
     if at != data.len() {
         return Err(LoadError::Corrupt("unexpected metadata bytes"));
     }
@@ -1284,7 +1317,7 @@ pub(crate) fn index_from_own_map(map: &std::sync::Arc<memmap2::Mmap>) -> Result<
             "index file length differs from its header",
         ));
     }
-    let mut index = assemble(read_sections(map, Some(map), &header)?);
+    let mut index = assemble(read_sections(map, Some(map), &header, false)?);
     index.file_checksum = Some(header.checksum);
     Ok(index)
 }

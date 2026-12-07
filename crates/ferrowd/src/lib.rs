@@ -111,6 +111,33 @@ impl Snapshot {
             mode: "loaded index file".into(),
         })
     }
+
+    /// Fast-path load for the service's own ACL-protected index file: maps in
+    /// < 1 ms without faulting the whole file for CRC-32, then verifies the
+    /// whole-file checksum on a background thread. Falls back to [`from_file`]
+    /// for older index versions or non-mappable files.
+    pub fn from_trusted_file(path: &std::path::Path) -> std::io::Result<Snapshot> {
+        let index = match Index::load_trusted(path) {
+            Ok(index) => index,
+            Err(_) => return Self::from_file(path),
+        };
+        let verify_path = path.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("ferrow-index-verify".into())
+            .spawn(move || {
+                if let Err(e) = Index::verify_file(&verify_path) {
+                    eventlog::warn(format!(
+                        "background verification of the saved index failed: {e}"
+                    ));
+                }
+            });
+        Ok(Snapshot {
+            report: format!("loaded {} entries from {}", index.len(), path.display()),
+            index: Arc::new(index),
+            live: None,
+            mode: "loaded index file".into(),
+        })
+    }
 }
 
 /// The current snapshot, swap-able without blocking readers:
@@ -281,6 +308,9 @@ pub fn initial_snapshot(config: &DaemonConfig) -> std::io::Result<Snapshot> {
     if let Some(path) = &config.index_path
         && path.exists()
     {
+        if config.endpoint == Endpoint::default_service() {
+            return Snapshot::from_trusted_file(path);
+        }
         return Snapshot::from_file(path);
     }
     if !config.roots.is_empty() {
