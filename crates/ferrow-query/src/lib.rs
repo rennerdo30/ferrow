@@ -761,10 +761,56 @@ fn sort_hits_in_place(
             .then_with(|| index.name(a).cmp(index.name(b)))
             .then_with(|| a.cmp(&b))
     };
+    let cmp_folder = |a: u32, b: u32| -> std::cmp::Ordering {
+        let pa = index.parent(a);
+        let pb = index.parent(b);
+        if pa == pb {
+            return cmp_name(a, b);
+        }
+        let mut ca = Vec::with_capacity(8);
+        let mut cur = pa;
+        while cur != ferrow_index::ROOT_PARENT {
+            ca.push(cur);
+            cur = index.parent(cur);
+        }
+        let mut cb = Vec::with_capacity(8);
+        let mut cur = pb;
+        while cur != ferrow_index::ROOT_PARENT {
+            cb.push(cur);
+            cur = index.parent(cur);
+        }
+        let mut ia = ca.len();
+        let mut ib = cb.len();
+        let folder_ord = loop {
+            match (ia > 0, ib > 0) {
+                (false, false) => break std::cmp::Ordering::Equal,
+                (false, true) => break std::cmp::Ordering::Less,
+                (true, false) => break std::cmp::Ordering::Greater,
+                (true, true) => {
+                    ia -= 1;
+                    ib -= 1;
+                    let xa = ca[ia];
+                    let xb = cb[ib];
+                    if xa != xb {
+                        break cmp_name(xa, xb);
+                    }
+                }
+            }
+        };
+        let o = if descending {
+            folder_ord.reverse()
+        } else {
+            folder_ord
+        };
+        o.then_with(|| cmp_name(a, b))
+    };
     let cmp = |&a: &u32, &b: &u32| -> std::cmp::Ordering {
         if sort == SortKey::Name {
             let o = cmp_name(a, b);
             return if descending { o.reverse() } else { o };
+        }
+        if sort == SortKey::Folder {
+            return cmp_folder(a, b);
         }
         let va = index.metadata_value(sort, a);
         let vb = index.metadata_value(sort, b);
@@ -985,13 +1031,8 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                         let ok_allow =
                             allowed.is_none_or(|bits| (bits[id / 64] >> (id % 64)) & 1 != 0);
                         if ok_allow
-                            && matcher.matches_after_anchor(
-                                index,
-                                id as u32,
-                                skip_idx,
-                                scratch,
-                                cancel,
-                            )
+                            && matcher
+                                .matches_after_anchor(index, id as u32, skip_idx, scratch, cancel)
                         {
                             local += 1;
                         }

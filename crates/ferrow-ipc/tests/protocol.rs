@@ -71,6 +71,7 @@ fn round_trip(id: u32, message: Message) {
 fn every_message_round_trips() {
     for sort in [
         Sort::Name,
+        Sort::Folder,
         Sort::Size,
         Sort::Modified,
         Sort::Created,
