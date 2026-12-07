@@ -192,7 +192,8 @@ pub fn filter_hits(
             visited: 0,
         };
     }
-    let matcher = Matcher::new(query);
+    let mut matcher = Matcher::new(query);
+    matcher.bind_index(index, cancel);
     let (hits, visited) = match &matcher {
         Matcher::Plain(m) => filter_slice(index, m, candidates, limit, cancel),
         Matcher::General(m) => filter_slice(index, m, candidates, limit, cancel),
@@ -237,15 +238,14 @@ fn filter_slice<M: EntryMatcher>(
 
     let chunks: Vec<Vec<u32>> = candidates
         .par_chunks(BLOCK_SIZE)
-        .map(|block| {
-            let mut scratch = Scratch::default();
+        .map_init(Scratch::default, |scratch, block| {
             let mut local = Vec::new();
             for sub in block.chunks(CANCEL_INTERVAL) {
                 if cancel.is_cancelled() {
                     return Vec::new();
                 }
                 for &id in sub {
-                    if matcher.matches(index, id, &mut scratch, cancel) {
+                    if matcher.matches(index, id, scratch, cancel) {
                         local.push(id);
                     }
                 }
@@ -291,12 +291,27 @@ pub fn filter_tagged_hits(
     if limit == Some(0) || candidates.is_empty() {
         return (Vec::new(), false);
     }
-    let matcher = Matcher::new(query);
-    let hits = match &matcher {
-        Matcher::Plain(m) => filter_tagged_slice(primary, secondary, m, candidates, limit, cancel),
-        Matcher::General(m) => {
-            filter_tagged_slice(primary, secondary, m, candidates, limit, cancel)
+    let mut primary_matcher = Matcher::new(query);
+    primary_matcher.bind_index(primary, cancel);
+    let secondary_matcher = secondary.map(|idx| {
+        let mut m = Matcher::new(query);
+        m.bind_index(idx, cancel);
+        m
+    });
+    let hits = match (&primary_matcher, &secondary_matcher) {
+        (Matcher::Plain(mp), Some(Matcher::Plain(ms))) => {
+            filter_tagged_slice(primary, secondary, mp, Some(ms), candidates, limit, cancel)
         }
+        (Matcher::Plain(mp), None) => {
+            filter_tagged_slice(primary, None, mp, None, candidates, limit, cancel)
+        }
+        (Matcher::General(mp), Some(Matcher::General(ms))) => {
+            filter_tagged_slice(primary, secondary, mp, Some(ms), candidates, limit, cancel)
+        }
+        (Matcher::General(mp), None) => {
+            filter_tagged_slice(primary, None, mp, None, candidates, limit, cancel)
+        }
+        _ => unreachable!("same query always builds the same matcher variant"),
     };
     let cancelled = cancel.is_cancelled();
     (if cancelled { Vec::new() } else { hits }, cancelled)
@@ -305,7 +320,8 @@ pub fn filter_tagged_hits(
 fn filter_tagged_slice<M: EntryMatcher>(
     primary: &Index,
     secondary: Option<&Index>,
-    matcher: &M,
+    primary_matcher: &M,
+    secondary_matcher: Option<&M>,
     candidates: &[TaggedHit],
     limit: Option<usize>,
     cancel: &CancelToken,
@@ -313,9 +329,11 @@ fn filter_tagged_slice<M: EntryMatcher>(
     let matches_one =
         |hit: TaggedHit, s_primary: &mut Scratch, s_secondary: &mut Scratch| -> bool {
             if hit.secondary {
-                secondary.is_some_and(|idx| matcher.matches(idx, hit.id, s_secondary, cancel))
+                secondary
+                    .zip(secondary_matcher)
+                    .is_some_and(|(idx, m)| m.matches(idx, hit.id, s_secondary, cancel))
             } else {
-                matcher.matches(primary, hit.id, s_primary, cancel)
+                primary_matcher.matches(primary, hit.id, s_primary, cancel)
             }
         };
 
@@ -341,22 +359,23 @@ fn filter_tagged_slice<M: EntryMatcher>(
 
     let chunks: Vec<Vec<TaggedHit>> = candidates
         .par_chunks(BLOCK_SIZE)
-        .map(|block| {
-            let mut s_primary = Scratch::default();
-            let mut s_secondary = Scratch::default();
-            let mut local = Vec::new();
-            for sub in block.chunks(CANCEL_INTERVAL) {
-                if cancel.is_cancelled() {
-                    return Vec::new();
-                }
-                for &hit in sub {
-                    if matches_one(hit, &mut s_primary, &mut s_secondary) {
-                        local.push(hit);
+        .map_init(
+            || (Scratch::default(), Scratch::default()),
+            |(s_primary, s_secondary), block| {
+                let mut local = Vec::new();
+                for sub in block.chunks(CANCEL_INTERVAL) {
+                    if cancel.is_cancelled() {
+                        return Vec::new();
+                    }
+                    for &hit in sub {
+                        if matches_one(hit, s_primary, s_secondary) {
+                            local.push(hit);
+                        }
                     }
                 }
-            }
-            local
-        })
+                local
+            },
+        )
         .collect();
     if cancel.is_cancelled() {
         return Vec::new();
