@@ -23,6 +23,7 @@ use ferrow_walk::{ScanReport, WalkOptions};
 pub mod access;
 pub mod accounts;
 mod admission;
+mod cache;
 pub mod control;
 #[cfg(any(unix, test))]
 mod definition;
@@ -131,25 +132,37 @@ impl Snapshot {
     }
 }
 
+struct VersionedSnapshot {
+    id: u64,
+    snapshot: Arc<Snapshot>,
+}
+
 /// The current snapshot, swap-able without blocking readers:
 /// `get` acquires an immutable Arc through ArcSwap's nonblocking reader path.
 #[derive(Clone)]
 pub struct SnapshotStore {
-    inner: Arc<arc_swap::ArcSwap<Snapshot>>,
+    inner: Arc<arc_swap::ArcSwap<VersionedSnapshot>>,
+    next_id: Arc<std::sync::atomic::AtomicU64>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     changes: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
     /// Wakes `Watch` requests on publication; `true` once the server stops.
     watchers: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    cache: Arc<cache::QueryCache>,
 }
 
 impl SnapshotStore {
     pub fn new(snapshot: Snapshot) -> SnapshotStore {
         snapshot.index.warm_trigrams_background();
         SnapshotStore {
-            inner: Arc::new(arc_swap::ArcSwap::from_pointee(snapshot)),
+            inner: Arc::new(arc_swap::ArcSwap::from_pointee(VersionedSnapshot {
+                id: 1,
+                snapshot: Arc::new(snapshot),
+            })),
+            next_id: Arc::new(std::sync::atomic::AtomicU64::new(2)),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             changes: Arc::new(std::sync::Mutex::new(None)),
             watchers: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            cache: Arc::new(cache::QueryCache::new(1)),
         }
     }
 
@@ -177,14 +190,19 @@ impl SnapshotStore {
 
     /// Release every waiting `Watch` (server shutdown).
     pub fn close_watchers(&self) {
-        self.inner.load().index.retire_trigrams();
+        self.inner.load().snapshot.index.retire_trigrams();
         let (closing, wake) = &*self.watchers;
         *closing.lock().unwrap_or_else(|e| e.into_inner()) = true;
         wake.notify_all();
     }
 
     pub fn get(&self) -> Arc<Snapshot> {
-        self.inner.load_full()
+        self.inner.load().snapshot.clone()
+    }
+
+    fn get_versioned(&self) -> (u64, Arc<Snapshot>) {
+        let v = self.inner.load();
+        (v.id, v.snapshot.clone())
     }
 
     /// Replace the current snapshot. Readers that already hold
@@ -198,11 +216,16 @@ impl SnapshotStore {
         new_index.warm_trigrams_background();
         // swap returns the old Arc: reclamation happens after publication,
         // without holding a reader/writer or application publication lock.
-        let old = self.inner.swap(Arc::new(snapshot));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let old = self.inner.swap(Arc::new(VersionedSnapshot {
+            id,
+            snapshot: Arc::new(snapshot),
+        }));
+        self.cache.reset(id);
         // Cancel any in-flight warmup for a replaced base index; live-delta
-        // updates share the same `Arc<Index>` so their warmup keeps running.
-        if !Arc::ptr_eq(&old.index, &new_index) {
-            old.index.retire_trigrams();
+        // updates share the same \Arc<Index>\ so their warmup keeps running.
+        if !Arc::ptr_eq(&old.snapshot.index, &new_index) {
+            old.snapshot.index.retire_trigrams();
         }
         // Increment after publishing the pointer, before notifying persistence.
         // A saver reads the generation before acquiring its snapshot, so it
@@ -223,7 +246,9 @@ impl SnapshotStore {
         {
             let _ = sender.try_send(());
         }
-        retire(old);
+        let old_snapshot = old.snapshot.clone();
+        drop(old);
+        retire(old_snapshot);
     }
 
     /// Scan and swap in the result.
@@ -591,8 +616,166 @@ pub fn handle(store: &SnapshotStore, request: Request) -> Vec<Response> {
     handle_cancel(store, request, CancelToken::new())
 }
 
+/// Extra rows fetched beyond a `Page` request for non-regex queries so
+/// adjacent scroll pages and follow-up `Count` calls hit the cache in O(1).
+const PAGE_PREFETCH_EXTRA: usize = 1_500;
+
+fn query_has_regex(query: &Query) -> bool {
+    query.terms.iter().any(|t| {
+        matches!(
+            t.pattern,
+            ferrow_query::Pattern::Regex(_) | ferrow_query::Pattern::WordLiteral(_)
+        )
+    })
+}
+
+fn to_tagged(hits: Vec<Hit>) -> Vec<ferrow_query::TaggedHit> {
+    hits.into_iter()
+        .map(|h| ferrow_query::TaggedHit {
+            secondary: h.delta,
+            id: h.id,
+        })
+        .collect()
+}
+
+fn cached_snapshot_search(
+    store: &SnapshotStore,
+    snapshot_id: u64,
+    snapshot: &Snapshot,
+    text: &str,
+    query: &Query,
+    options: &SearchOptions,
+    allow_prefetch: bool,
+) -> (
+    Arc<Vec<ferrow_query::TaggedHit>>,
+    ferrow_query::SearchResult,
+) {
+    if let Some(entry) = store.cache.lookup_exact(
+        snapshot_id,
+        text,
+        query,
+        options.sort,
+        options.descending,
+        options.limit,
+    ) {
+        return (
+            entry.hits,
+            ferrow_query::SearchResult {
+                sort_status: ferrow_query::SortStatus::Ready,
+                sort_unavailable: None,
+                hits: Vec::new(),
+                cancelled: false,
+                visited: 0,
+            },
+        );
+    }
+
+    if let Some(parent) =
+        store
+            .cache
+            .lookup_refinement(snapshot_id, query, options.sort, options.descending)
+    {
+        let secondary = snapshot.live.as_ref().map(|l| &*l.delta);
+        let (narrowed, cancelled) = ferrow_query::filter_tagged_hits(
+            &snapshot.index,
+            secondary,
+            query,
+            &parent.hits,
+            None,
+            &options.cancel,
+        );
+        let hits = Arc::new(narrowed);
+        if !cancelled {
+            store.cache.insert(
+                snapshot_id,
+                cache::CacheEntry {
+                    text: text.to_owned(),
+                    query: query.clone(),
+                    sort: options.sort,
+                    descending: options.descending,
+                    complete: true,
+                    hits: hits.clone(),
+                },
+            );
+        }
+        return (
+            hits,
+            ferrow_query::SearchResult {
+                sort_status: ferrow_query::SortStatus::Ready,
+                sort_unavailable: None,
+                hits: Vec::new(),
+                cancelled,
+                visited: parent.hits.len(),
+            },
+        );
+    }
+
+    let mut search_options = options.clone();
+    if allow_prefetch
+        && !query_has_regex(query)
+        && let Some(req) = options.limit
+        && req > 0
+        && req < cache::MAX_HITS_PER_ENTRY
+    {
+        search_options.limit = Some(
+            req.saturating_add(PAGE_PREFETCH_EXTRA)
+                .min(cache::MAX_HITS_PER_ENTRY),
+        );
+    }
+    let (hits, result) = snapshot_search(snapshot, query, &search_options);
+    let tagged = Arc::new(to_tagged(hits));
+    if !result.cancelled
+        && result.sort_unavailable.is_none()
+        && result.sort_status == ferrow_query::SortStatus::Ready
+    {
+        let complete = search_options
+            .limit
+            .is_none_or(|fetch_limit| tagged.len() < fetch_limit);
+        if complete || !tagged.is_empty() {
+            store.cache.insert(
+                snapshot_id,
+                cache::CacheEntry {
+                    text: text.to_owned(),
+                    query: query.clone(),
+                    sort: options.sort,
+                    descending: options.descending,
+                    complete,
+                    hits: tagged.clone(),
+                },
+            );
+        }
+    }
+    (tagged, result)
+}
+
+fn cached_snapshot_count(
+    store: &SnapshotStore,
+    snapshot_id: u64,
+    snapshot: &Snapshot,
+    text: &str,
+    query: &Query,
+    cancel: &CancelToken,
+) -> (usize, bool) {
+    if let Some(n) = store.cache.lookup_complete_count(snapshot_id, text, query) {
+        return (n, false);
+    }
+    if let Some(parent) = store.cache.lookup_refinement_any_sort(snapshot_id, query) {
+        let secondary = snapshot.live.as_ref().map(|l| &*l.delta);
+        let (narrowed, cancelled) = ferrow_query::filter_tagged_hits(
+            &snapshot.index,
+            secondary,
+            query,
+            &parent.hits,
+            None,
+            cancel,
+        );
+        return (narrowed.len(), cancelled);
+    }
+    snapshot_count(snapshot, query, cancel)
+}
+
 fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -> Vec<Response> {
-    let snapshot = store.get();
+    let (snapshot_id, snapshot) = store.get_versioned();
     match request {
         Request::Query {
             text,
@@ -616,18 +799,28 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
                 Ok(q) => q,
                 Err(e) => return vec![bad_request(e.to_string())],
             };
+            let req_limit = if limit == 0 {
+                MAX_QUERY_RESULTS + 1
+            } else {
+                (limit as usize).min(MAX_QUERY_RESULTS + 1)
+            };
             let options = SearchOptions {
                 sort: sort_key(sort),
                 descending: flags & ferrow_ipc::protocol::QUERY_DESCENDING != 0,
-                limit: Some(if limit == 0 {
-                    MAX_QUERY_RESULTS + 1
-                } else {
-                    (limit as usize).min(MAX_QUERY_RESULTS + 1)
-                }),
+                limit: Some(req_limit),
                 cancel,
                 ..SearchOptions::default()
             };
-            let (hits, result) = snapshot_search(&snapshot, &query, &options);
+            let (all_hits, result) = cached_snapshot_search(
+                store,
+                snapshot_id,
+                &snapshot,
+                &text,
+                &query,
+                &options,
+                false,
+            );
+            let hits = &all_hits[..all_hits.len().min(req_limit)];
             if let Some(key) = result.sort_unavailable {
                 return vec![bad_request(format!(
                     "{key:?} column unavailable; enable the column and rebuild"
@@ -654,12 +847,16 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
             let mut page_bytes = 0usize;
             let mut buf: Vec<u8> = Vec::new();
             let mut page_start = 0;
-            let response = |paths: Vec<Vec<u8>>, ids: &[Hit], more| {
+            let response = |paths: Vec<Vec<u8>>, ids: &[ferrow_query::TaggedHit], more| {
                 if metadata {
                     let rows = paths
                         .into_iter()
                         .zip(ids)
-                        .map(|(path, &hit)| {
+                        .map(|(path, &th)| {
+                            let hit = Hit {
+                                delta: th.secondary,
+                                id: th.id,
+                            };
                             let m = snapshot.metadata_of(hit);
                             ferrow_ipc::FileRow {
                                 path,
@@ -684,7 +881,11 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
                     Response::Results { paths, more }
                 }
             };
-            for (position, &hit) in hits.iter().enumerate() {
+            for (position, &th) in hits.iter().enumerate() {
+                let hit = Hit {
+                    delta: th.secondary,
+                    id: th.id,
+                };
                 snapshot.index_of(hit).path_bytes(hit.id, &mut buf);
                 total_bytes = total_bytes.saturating_add(buf.len() + if metadata { 41 } else { 4 });
                 if total_bytes > ferrow_ipc::MAX_FRAME_BYTES
@@ -734,11 +935,19 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
             let options = SearchOptions {
                 sort: sort_key(sort),
                 descending: flags & ferrow_ipc::protocol::QUERY_DESCENDING != 0,
-                limit: Some(offset as usize + limit as usize),
+                limit: Some((offset as usize).saturating_add(limit as usize)),
                 cancel,
                 ..SearchOptions::default()
             };
-            let (hits, result) = snapshot_search(&snapshot, &query, &options);
+            let (hits, result) = cached_snapshot_search(
+                store,
+                snapshot_id,
+                &snapshot,
+                &text,
+                &query,
+                &options,
+                true,
+            );
             if let Some(key) = result.sort_unavailable {
                 return vec![bad_request(format!(
                     "{key:?} column unavailable; enable the column and rebuild"
@@ -753,7 +962,11 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
             let mut rows = Vec::new();
             let mut bytes = 32usize;
             let mut buf = Vec::new();
-            for &hit in hits.iter().skip(offset as usize) {
+            for &th in hits.iter().skip(offset as usize).take(limit as usize) {
+                let hit = Hit {
+                    delta: th.secondary,
+                    id: th.id,
+                };
                 snapshot.index_of(hit).path_bytes(hit.id, &mut buf);
                 bytes += buf.len() + 41;
                 if bytes > ferrow_ipc::MAX_FRAME_BYTES
@@ -797,7 +1010,8 @@ fn handle_cancel(store: &SnapshotStore, request: Request, cancel: CancelToken) -
                 Ok(q) => q,
                 Err(e) => return vec![bad_request(e.to_string())],
             };
-            let (n, cancelled) = snapshot_count(&snapshot, &query, &cancel);
+            let (n, cancelled) =
+                cached_snapshot_count(store, snapshot_id, &snapshot, &text, &query, &cancel);
             if cancelled {
                 return vec![Response::Error {
                     code: ErrorCode::Cancelled,
@@ -1431,6 +1645,124 @@ mod delta_search_tests {
             compared > 4000 && mixed > compared / 4,
             "{mixed}/{compared}"
         );
+    }
+
+    #[test]
+    fn query_cache_serves_pages_refinements_counts_and_clears_on_swap() {
+        let mut rng = Rng::new(42);
+        let snap = snapshot(&mut rng, 200, 50);
+        let store = SnapshotStore::new(snap);
+
+        // First page populates the cache (complete because 250 < prefetch).
+        let page0 = handle(
+            &store,
+            Request::Page {
+                text: "a".into(),
+                offset: 0,
+                limit: 10,
+                sort: ferrow_ipc::Sort::Name,
+                flags: 0,
+            },
+        );
+        let rows0 = match &page0[0] {
+            Response::Rows { rows, .. } => rows.clone(),
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        assert_eq!(rows0.len(), 10);
+        assert_eq!(store.cache.stats().0, 1);
+
+        // Second page reads from cache and matches a single 20-row slice.
+        let page1 = handle(
+            &store,
+            Request::Page {
+                text: "a".into(),
+                offset: 10,
+                limit: 10,
+                sort: ferrow_ipc::Sort::Name,
+                flags: 0,
+            },
+        );
+        let rows1 = match &page1[0] {
+            Response::Rows { rows, .. } => rows.clone(),
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        assert_eq!(rows1.len(), 10);
+        let page01 = handle(
+            &store,
+            Request::Page {
+                text: "a".into(),
+                offset: 0,
+                limit: 20,
+                sort: ferrow_ipc::Sort::Name,
+                flags: 0,
+            },
+        );
+        let rows01 = match &page01[0] {
+            Response::Rows { rows, .. } => rows.clone(),
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        let combined: Vec<_> = rows0.iter().chain(rows1.iter()).map(|r| &r.path).collect();
+        let whole: Vec<_> = rows01.iter().map(|r| &r.path).collect();
+        assert_eq!(combined, whole);
+
+        // Refinement narrows cached hits and matches a fresh uncached query.
+        let narrow = handle(
+            &store,
+            Request::Page {
+                text: "alpha".into(),
+                offset: 0,
+                limit: 200,
+                sort: ferrow_ipc::Sort::Name,
+                flags: 0,
+            },
+        );
+        let narrow_rows = match &narrow[0] {
+            Response::Rows { rows, .. } => rows.clone(),
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        let count_resp = handle(
+            &store,
+            Request::Count {
+                text: "alpha".into(),
+            },
+        );
+        let count_n = match &count_resp[0] {
+            Response::Count { n } => *n as usize,
+            other => panic!("expected Count, got {other:?}"),
+        };
+        assert_eq!(narrow_rows.len(), count_n);
+
+        // Compare against a fresh store with empty cache.
+        let fresh = SnapshotStore::new(snapshot(&mut Rng::new(42), 200, 50));
+        let fresh_page = handle(
+            &fresh,
+            Request::Page {
+                text: "alpha".into(),
+                offset: 0,
+                limit: 200,
+                sort: ferrow_ipc::Sort::Name,
+                flags: 0,
+            },
+        );
+        let fresh_rows = match &fresh_page[0] {
+            Response::Rows { rows, .. } => rows.clone(),
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        assert_eq!(
+            narrow_rows.iter().map(|r| &r.path).collect::<Vec<_>>(),
+            fresh_rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+
+        // Publishing a new snapshot clears the cache immediately.
+        store.swap(Snapshot::empty());
+        assert_eq!(store.cache.stats(), (0, 0));
+        let empty_count = handle(
+            &store,
+            Request::Count {
+                text: "alpha".into(),
+            },
+        );
+        assert!(matches!(empty_count[0], Response::Count { n: 0 }));
     }
 
     #[test]
