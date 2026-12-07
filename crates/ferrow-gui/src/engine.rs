@@ -380,6 +380,17 @@ impl Engine {
     }
 }
 
+/// Maximum hits retained in the local-mode incremental narrowing cache.
+const LOCAL_CACHE_MAX_HITS: usize = 250_000;
+
+struct LocalCache {
+    index_ptr: usize,
+    query: Query,
+    sort: SortKey,
+    descending: bool,
+    hits: Arc<Vec<u32>>,
+}
+
 struct Worker<W: Fn()> {
     events: Sender<Event>,
     wake: W,
@@ -392,6 +403,8 @@ struct Worker<W: Fn()> {
     probing: Arc<AtomicBool>,
     /// Why the service is not in use, as last reported to the UI.
     gap: Option<ServiceGap>,
+    /// Last complete local search result for incremental keystroke narrowing.
+    local_cache: Option<LocalCache>,
 }
 
 impl<W: Fn()> Worker<W> {
@@ -404,6 +417,7 @@ impl<W: Fn()> Worker<W> {
             commands: None,
             probing: Arc::new(AtomicBool::new(false)),
             gap: None,
+            local_cache: None,
         }
     }
 
@@ -454,7 +468,7 @@ impl<W: Fn()> Worker<W> {
                 descending,
             } => {
                 if self.remote.is_some() {
-                    self.remote_search(generation, &text, sort, descending);
+                    self.remote_search(generation, &text, cancel, sort, descending);
                 } else {
                     self.search(generation, &text, cancel, sort, descending);
                 }
@@ -554,6 +568,7 @@ impl<W: Fn()> Worker<W> {
     fn set_index(&mut self, index: Index, elapsed: Duration, source: String) {
         let index = Arc::new(index);
         self.index = Some(index.clone());
+        self.local_cache = None;
         self.send(Event::Loaded {
             index,
             elapsed,
@@ -642,6 +657,7 @@ impl<W: Fn()> Worker<W> {
         });
         // Searches go to the service now; free the local index.
         self.index = None;
+        self.local_cache = None;
         self.send(Event::Remote { entries, report });
         if let (Some(commands), Ok(mut watcher)) = (self.commands.clone(), connect()) {
             let _ = std::thread::Builder::new()
@@ -708,7 +724,17 @@ impl<W: Fn()> Worker<W> {
         self.probe_service();
     }
 
-    fn remote_search(&mut self, generation: u64, text: &str, sort: SortKey, descending: bool) {
+    fn remote_search(
+        &mut self,
+        generation: u64,
+        text: &str,
+        cancel: Arc<AtomicBool>,
+        sort: SortKey,
+        descending: bool,
+    ) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let started = Instant::now();
         if let Err(e) = Query::parse(text) {
             self.send(Event::QueryError {
@@ -721,13 +747,14 @@ impl<W: Fn()> Worker<W> {
         let Some(remote) = self.remote.as_mut() else {
             return;
         };
-        let client = &mut remote.client;
-        let result = client.count(text).and_then(|total| {
-            let (rows, columns, pending) =
-                client.page(text, 0, REMOTE_PAGE as u32, remote_sort(sort), descending)?;
-            Ok((total, rows, columns, pending))
-        });
-        let (total, rows, columns, pending) = match result {
+        // Fetch page 0 first so the UI paints immediately instead of blocking
+        // behind a full-index `count`. When fewer than `REMOTE_PAGE` rows come
+        // back, we already know the exact total and skip `count` completely.
+        let page_result =
+            remote
+                .client
+                .page(text, 0, REMOTE_PAGE as u32, remote_sort(sort), descending);
+        let (rows, columns, pending) = match page_result {
             Ok(r) => r,
             Err(e) if remote_failure(&e) == RemoteFailure::SortUnavailable => {
                 // The service's index has no data for this sort column
@@ -764,20 +791,55 @@ impl<W: Fn()> Worker<W> {
             }
             Err(e) => return self.remote_failed(e),
         };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let first_is_all = rows.len() < REMOTE_PAGE;
+        let first_len = rows.len();
         let mut query = RemoteQuery {
             generation,
             text: text.to_owned(),
             sort,
             descending,
-            total: total as usize,
+            total: first_len,
             columns,
             rows: std::collections::BTreeMap::new(),
         };
         query.insert(0, rows);
-        let hits = query.hits();
+        let first_hits = query.hits();
         if let Some(remote) = self.remote.as_mut() {
             remote.current = Some(query);
         }
+        self.send(Event::Results {
+            generation,
+            hits: first_hits,
+            complete: first_is_all,
+            elapsed: started.elapsed(),
+            sort_pending: pending,
+            sort_unavailable: false,
+        });
+        if first_is_all || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(remote) = self.remote.as_mut() else {
+            return;
+        };
+        let total = match remote.client.count(text) {
+            Ok(n) => n as usize,
+            Err(e) => return self.remote_failed(e),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(current) = remote
+            .current
+            .as_mut()
+            .filter(|q| q.generation == generation)
+        else {
+            return;
+        };
+        current.total = total.max(first_len);
+        let hits = current.hits();
         self.send(Event::Results {
             generation,
             hits,
@@ -828,14 +890,16 @@ impl<W: Fn()> Worker<W> {
         reason = "SearchOptions gains fields under ferrow-query's test-hooks feature"
     )]
     fn search(
-        &self,
+        &mut self,
         generation: u64,
         text: &str,
         cancel: Arc<AtomicBool>,
         sort: SortKey,
         descending: bool,
     ) {
-        let Some(index) = &self.index else { return };
+        let Some(index) = self.index.clone() else {
+            return;
+        };
         let started = Instant::now();
         let query = match Query::parse(text) {
             Ok(q) => q,
@@ -861,6 +925,37 @@ impl<W: Fn()> Worker<W> {
             return;
         }
         let token = CancelToken::from_flag(cancel);
+        let index_ptr = Arc::as_ptr(&index) as usize;
+        if let Some(cached) = self.local_cache.as_ref().filter(|c| {
+            c.index_ptr == index_ptr
+                && c.sort == sort
+                && c.descending == descending
+                && ferrow_query::is_refinement(&c.query, &query)
+        }) {
+            let narrowed = ferrow_query::filter_hits(&index, &query, &cached.hits, None, &token);
+            if narrowed.cancelled {
+                return;
+            }
+            let hits = Arc::new(narrowed.hits);
+            if hits.len() <= LOCAL_CACHE_MAX_HITS {
+                self.local_cache = Some(LocalCache {
+                    index_ptr,
+                    query,
+                    sort,
+                    descending,
+                    hits: hits.clone(),
+                });
+            }
+            self.send(Event::Results {
+                generation,
+                hits: Hits::Some(hits),
+                complete: true,
+                elapsed: started.elapsed(),
+                sort_pending: false,
+                sort_unavailable: false,
+            });
+            return;
+        }
         let options = |limit| SearchOptions {
             limit,
             cancel: token.clone(),
@@ -871,19 +966,34 @@ impl<W: Fn()> Worker<W> {
         };
         // First page: stops early, so typing feels instant even when
         // the full list takes longer.
-        let first = ferrow_query::search(index, &query, &options(Some(FIRST_PAGE)));
+        let first = ferrow_query::search(&index, &query, &options(Some(FIRST_PAGE)));
         if first.cancelled {
             return;
         }
         let pending = first.sort_status == SortStatus::Pending;
         if pending {
-            self.notify_when_sorted(index, sort);
+            self.notify_when_sorted(&index, sort);
         }
         let unavailable = first.sort_unavailable.is_some();
         let first_is_all = first.hits.len() < FIRST_PAGE;
+        let first_hits = Arc::new(first.hits);
+        if first_is_all
+            && !pending
+            && !unavailable
+            && first.sort_status == SortStatus::Ready
+            && first_hits.len() <= LOCAL_CACHE_MAX_HITS
+        {
+            self.local_cache = Some(LocalCache {
+                index_ptr,
+                query: query.clone(),
+                sort,
+                descending,
+                hits: first_hits.clone(),
+            });
+        }
         self.send(Event::Results {
             generation,
-            hits: Hits::Some(Arc::new(first.hits)),
+            hits: Hits::Some(first_hits),
             complete: first_is_all,
             elapsed: started.elapsed(),
             sort_pending: pending,
@@ -892,13 +1002,26 @@ impl<W: Fn()> Worker<W> {
         if first_is_all {
             return;
         }
-        let full = ferrow_query::search(index, &query, &options(None));
+        let full = ferrow_query::search(&index, &query, &options(None));
         if full.cancelled {
             return;
         }
+        let full_hits = Arc::new(full.hits);
+        if full.sort_status == SortStatus::Ready
+            && full.sort_unavailable.is_none()
+            && full_hits.len() <= LOCAL_CACHE_MAX_HITS
+        {
+            self.local_cache = Some(LocalCache {
+                index_ptr,
+                query,
+                sort,
+                descending,
+                hits: full_hits.clone(),
+            });
+        }
         self.send(Event::Results {
             generation,
-            hits: Hits::Some(Arc::new(full.hits)),
+            hits: Hits::Some(full_hits),
             complete: true,
             elapsed: started.elapsed(),
             sort_pending: full.sort_status == SortStatus::Pending,
@@ -1244,7 +1367,7 @@ mod tests {
 
     #[test]
     fn empty_query_is_all_without_copy() {
-        let (w, rx) = worker();
+        let (mut w, rx) = worker();
         w.search(
             1,
             "  ",
@@ -1257,7 +1380,7 @@ mod tests {
 
     #[test]
     fn query_hits_in_name_order() {
-        let (w, rx) = worker();
+        let (mut w, rx) = worker();
         w.search(
             1,
             "alpha",
@@ -1274,8 +1397,36 @@ mod tests {
     }
 
     #[test]
+    fn local_search_narrows_cached_hits_on_refinement() {
+        let (mut w, rx) = worker();
+        w.search(
+            1,
+            "a",
+            Arc::new(AtomicBool::new(false)),
+            SortKey::Name,
+            false,
+        );
+        let _ = final_hits(&rx);
+        assert!(w.local_cache.is_some());
+        w.search(
+            2,
+            "alpha",
+            Arc::new(AtomicBool::new(false)),
+            SortKey::Name,
+            false,
+        );
+        let index = w.index.clone().unwrap();
+        let Some(Hits::Some(ids)) = final_hits(&rx) else {
+            panic!("no hits")
+        };
+        let names: Vec<_> = ids.iter().map(|&id| index.name(id).to_vec()).collect();
+        assert_eq!(names, vec![b"alpha.txt".to_vec(), b"Alphabet".to_vec()]);
+        assert_eq!(w.local_cache.as_ref().unwrap().hits.len(), 2);
+    }
+
+    #[test]
     fn cancelled_search_sends_nothing() {
-        let (w, rx) = worker();
+        let (mut w, rx) = worker();
         w.search(
             1,
             "a",
@@ -1300,7 +1451,7 @@ mod tests {
 
     #[test]
     fn bad_query_reports_error() {
-        let (w, rx) = worker();
+        let (mut w, rx) = worker();
         w.search(
             7,
             "\"open",
