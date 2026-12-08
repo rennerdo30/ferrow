@@ -51,6 +51,12 @@ const STATUS_HEIGHT: f32 = 28.0;
 const NOTICE_HEIGHT: f32 = 28.0;
 /// Gap between stacked notice bars and the list.
 const NOTICE_GAP: f32 = 4.0;
+/// Placeholder for egui's in-process clipboard; never reaches the system
+/// clipboard. egui-winit (built without its clipboard feature, see
+/// Cargo.toml) turns Ctrl+V and Shift+Insert into a paste event only while
+/// its in-process clipboard holds text, so the app primes it once and
+/// [`paste_from_system`] swaps in the real clipboard text.
+const PASTE_PRIMER: &str = "\u{0}ferrow-paste";
 
 enum State {
     Loading,
@@ -112,6 +118,8 @@ pub struct FerrowApp {
     dark: bool,
     accent: Option<[u8; 3]>,
     focus_search: bool,
+    /// [`PASTE_PRIMER`] has been handed to egui's in-process clipboard.
+    paste_primed: bool,
     title_logo: TitleLogo,
     /// Running inside a Remote Desktop session.
     remote: bool,
@@ -260,6 +268,7 @@ impl FerrowApp {
             dark,
             accent,
             focus_search: true,
+            paste_primed: false,
             title_logo: TitleLogo::new(),
             remote,
             page: Page::Results,
@@ -705,17 +714,21 @@ impl FerrowApp {
                 .max_rect(text_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        // Paste from the real system clipboard (the egui clipboard
-        // feature is off; see Cargo.toml).
+        // The search box takes the first line of a paste (the event already
+        // carries the system clipboard; see `paste_from_system`).
         if focused {
             let pasted = ui.input_mut(|i| {
-                let had = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-                    || i.consume_key(Modifiers::CTRL, Key::V);
-                i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
-                had
+                let mut pasted = None;
+                i.events.retain(|e| match e {
+                    egui::Event::Paste(text) => {
+                        pasted = Some(text.lines().next().unwrap_or("").to_owned());
+                        false
+                    }
+                    _ => true,
+                });
+                pasted
             });
-            if pasted && let Some(text) = platform::paste_text() {
-                let line = text.lines().next().unwrap_or("").to_owned();
+            if let Some(line) = pasted {
                 insert_at_cursor(ui.ctx(), id, &mut self.query, &line);
             }
         }
@@ -1347,6 +1360,16 @@ impl FerrowApp {
 }
 
 impl eframe::App for FerrowApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if raw_input
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Paste(_)))
+        {
+            paste_from_system(&mut raw_input.events, platform::paste_text());
+        }
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if self.backdrop {
             [0.0; 4]
@@ -1525,13 +1548,17 @@ impl eframe::App for FerrowApp {
             self.status_bar(&mut status_ui);
         }
 
-        // Forward egui copy commands (Ctrl+C in the search box) to the
-        // system clipboard.
+        if !self.paste_primed {
+            ctx.copy_text(PASTE_PRIMER.to_owned());
+            self.paste_primed = true;
+        }
+        // Forward egui copy commands (Ctrl+C and Ctrl+X in text fields) to
+        // the system clipboard.
         let copied: Vec<String> = ctx.output(|o| {
             o.commands
                 .iter()
                 .filter_map(|c| match c {
-                    egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                    egui::OutputCommand::CopyText(t) if t != PASTE_PRIMER => Some(t.clone()),
                     _ => None,
                 })
                 .collect()
@@ -1544,6 +1571,25 @@ impl eframe::App for FerrowApp {
 
 // -------------------------------------------------------------------
 // Helpers
+
+/// Give every paste event the system clipboard text instead of egui's
+/// in-process copy (see [`PASTE_PRIMER`]), so all text fields paste what
+/// was copied in any program. Without clipboard text the paste is dropped.
+fn paste_from_system(events: &mut Vec<egui::Event>, system: Option<String>) {
+    let system = system
+        .map(|t| t.replace("\r\n", "\n"))
+        .filter(|t| !t.is_empty());
+    events.retain_mut(|e| match e {
+        egui::Event::Paste(text) => match &system {
+            Some(s) => {
+                text.clone_from(s);
+                true
+            }
+            None => false,
+        },
+        _ => true,
+    });
+}
 
 fn insert_at_cursor(ctx: &egui::Context, id: egui::Id, text: &mut String, insert: &str) {
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -1754,6 +1800,31 @@ fn icon_file(painter: &egui::Painter, c: Pos2, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_carries_the_system_clipboard() {
+        let mut events = vec![
+            egui::Event::Text("a".into()),
+            egui::Event::Paste(PASTE_PRIMER.into()),
+        ];
+        paste_from_system(&mut events, Some("C:\\a\r\nb".into()));
+        assert_eq!(
+            events,
+            [
+                egui::Event::Text("a".into()),
+                egui::Event::Paste("C:\\a\nb".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_without_clipboard_text_is_dropped() {
+        for system in [None, Some(String::new())] {
+            let mut events = vec![egui::Event::Paste(PASTE_PRIMER.into()), egui::Event::Copy];
+            paste_from_system(&mut events, system);
+            assert_eq!(events, [egui::Event::Copy]);
+        }
+    }
 
     #[test]
     fn groups_thousands() {
