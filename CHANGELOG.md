@@ -2,6 +2,10 @@
 
 Release notes for each version. The release workflow copies a version's section into its GitHub release.
 
+## 0.1.0-beta.25
+
+- **Fixed: pasting into text fields.** Ctrl+V and Shift+Insert now paste text copied in any program into the search box (the first paste after starting Ferrow used to do nothing) and into the Settings fields such as the network folder path and the service account (they used to paste only text copied inside Ferrow).
+
 ## 0.1.0-beta.24
 
 - **Sort by Folder, and much faster sorting by Size and Date.**
