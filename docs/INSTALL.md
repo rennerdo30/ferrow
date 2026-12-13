@@ -31,6 +31,25 @@ Settings → Apps → Installed apps → Ferrow → Uninstall, or silently `"C:\
 
 Uninstall closes Ferrow (it never kills it), stops and removes the service, and removes the installed files, the Start menu entry and the Installed apps entry. **It never deletes your data:** `C:\ProgramData\Ferrow` (the service index) and `%LOCALAPPDATA%\ferrow` (the app's index and settings) stay. Delete them yourself if you no longer need them.
 
-## Linux and macOS
+## macOS
+
+Download a macOS package from the [releases page](https://github.com/rennerdo30/ferrow/releases):
+
+- **Disk image (recommended):** open `ferrow-<version>-macos-arm64.dmg` and drag `Ferrow.app` to `Applications` (or `~/Applications`).
+- **Installer package:** run `ferrow-<version>-macos-arm64.pkg` (supports both `/Applications` and `~/Applications`).
+- **Portable archive:** unpack `ferrow-<version>-macos-arm64.zip`.
+
+**What `Ferrow.app` contains**
+
+- `Contents/MacOS/ferrow-gui` (the desktop app), `Contents/MacOS/ferrow` (the CLI), and `Contents/MacOS/ferrowd` (the background index daemon).
+- `Contents/Resources/com.github.rennerdo30.ferrowd.plist` (reference launchd service template) and `LICENSE.txt`.
+
+**Optional background service on macOS:** run `sudo /Applications/Ferrow.app/Contents/MacOS/ferrow service install` (which finds the bundled sibling `ferrowd`, installs it to `/usr/local/libexec/ferrow/ferrowd`, and writes `/Library/LaunchDaemons/com.github.rennerdo30.ferrowd.plist`; see [service.md](service.md)).
+
+**Updating on macOS:** copies in `/Applications/Ferrow.app` or `~/Applications/Ferrow.app` support **Settings → Updates → Install update**. Ferrow downloads `ferrow-<version>-macos-<arch>.zip` (or `-macos-universal.zip`) and `SHA256SUMS.txt`, checks the SHA-256, unpacks with `ditto`, verifies `CFBundleIdentifier` and `codesign --verify --strict --deep`, closes cleanly, atomically swaps `Ferrow.app` (with rollback on error), and reopens it.
+
+**Uninstalling on macOS:** move `Ferrow.app` to the Trash (and, if you installed the optional launchd service, run `sudo ferrow service uninstall`). Your index and settings in `~/Library/Application Support/ferrow` stay untouched.
+
+## Linux
 
 Packages are not available yet; build from source (see the [README](../README.md#building)). The service can be installed with `sudo ferrow service install` ([service.md](service.md)).

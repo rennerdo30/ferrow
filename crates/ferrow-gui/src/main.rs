@@ -32,6 +32,13 @@ mod watchdog;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("ferrow-gui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // A copy that replaces a hung one waits for it to exit first. This
     // runs before any other thread starts (it clears an environment
     // variable).

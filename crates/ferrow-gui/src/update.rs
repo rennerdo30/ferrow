@@ -33,6 +33,9 @@ pub struct Updater {
     pub state: UpdateState,
     /// The once-per-launch check has been considered.
     pub opened: bool,
+    /// Set on macOS once the detached bundle updater is waiting for this
+    /// process to exit so the app closes cleanly.
+    should_close: bool,
     rx: Option<Receiver<Msg>>,
 }
 
@@ -112,14 +115,26 @@ pub fn test_can_install(on: bool) {
     FORCE_CAN_INSTALL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// True for a copy installed by setup, which can update itself. Other
-/// builds (development, portable) only link to the release page.
+/// True for an installed copy that can update itself (`%ProgramFiles%\Ferrow`
+/// on Windows; `/Applications/Ferrow.app` or `~/Applications/Ferrow.app` on
+/// macOS). Other builds (development, portable) only link to the release page.
 pub fn can_install() -> bool {
     #[cfg(all(test, feature = "screenshots"))]
     if FORCE_CAN_INSTALL.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    installed_sibling("ferrow-update.exe").is_some()
+    #[cfg(windows)]
+    {
+        installed_sibling("ferrow-update.exe").is_some()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ferrow_update::is_installed_copy()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -140,8 +155,15 @@ impl Updater {
         Updater {
             state: UpdateState::Idle,
             opened: false,
+            should_close: false,
             rx: None,
         }
+    }
+
+    /// True once the macOS bundle updater helper is waiting for this app to
+    /// exit so it can swap `Ferrow.app` and relaunch it.
+    pub fn take_should_close(&mut self) -> bool {
+        std::mem::take(&mut self.should_close)
     }
 
     pub fn busy(&self) -> bool {
@@ -167,17 +189,18 @@ impl Updater {
         }
     }
 
-    /// Ask for administrator approval and run the updater (Windows).
-    pub fn install(&mut self, version: &Version, wake: impl Fn() + Send + 'static) {
+    /// Install `release` on a worker thread (Windows: elevated `ferrow-update`;
+    /// macOS: verified `.zip` bundle swap helper).
+    pub fn install(&mut self, release: &Release, wake: impl Fn() + Send + 'static) {
         if self.busy() {
             return;
         }
         let (tx, rx) = channel();
-        let version = version.to_string();
+        let release = release.clone();
         let spawned = std::thread::Builder::new()
             .name("ferrow-update-install".into())
             .spawn(move || {
-                let _ = tx.send(Msg::Installed(run_updater(&version)));
+                let _ = tx.send(Msg::Installed(run_updater(&release)));
                 wake();
             });
         if spawned.is_ok() {
@@ -205,9 +228,14 @@ impl Updater {
             }
             Msg::Installed(result) => {
                 self.state = match result {
-                    // Setup normally closes this window first; if it is
-                    // still open, the update finished without restarting it.
-                    Ok(()) => UpdateState::UpToDate,
+                    // Windows setup closes this window itself; macOS waits for
+                    // this process to exit before swapping `Ferrow.app`.
+                    Ok(()) => {
+                        if cfg!(target_os = "macos") {
+                            self.should_close = true;
+                        }
+                        UpdateState::UpToDate
+                    }
                     Err(e) => UpdateState::InstallFailed(e),
                 };
                 false
@@ -276,7 +304,8 @@ fn curl_path() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-fn run_updater(version: &str) -> Result<(), String> {
+fn run_updater(release: &Release) -> Result<(), String> {
+    let version = release.version.to_string();
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
     use windows_sys::Win32::System::Threading::{
@@ -329,7 +358,16 @@ fn run_updater(version: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
-fn run_updater(_version: &str) -> Result<(), String> {
+#[cfg(target_os = "macos")]
+fn run_updater(release: &Release) -> Result<(), String> {
+    let asset = release
+        .asset_name
+        .as_deref()
+        .ok_or_else(|| "This release does not include a macOS update archive.".to_string())?;
+    ferrow_update::macos::install_update(&release.version, asset).map(|_| ())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn run_updater(_release: &Release) -> Result<(), String> {
     Err("Install updates through your package manager.".into())
 }

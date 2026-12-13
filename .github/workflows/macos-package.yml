@@ -1,0 +1,320 @@
+name: macos-package
+
+# Reusable macOS packaging, signing, notarization, and installer-test workflow.
+#
+# Signing and notarization secrets are optional: when omitted, outputs are
+# ad-hoc signed and verified cleanly.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref or tag to check out (empty = caller ref)'
+        required: false
+        type: string
+        default: ''
+      config:
+        description: 'Path to the macOS packaging manifest JSON'
+        required: false
+        type: string
+        default: 'installer/macos.json'
+      runner:
+        description: 'GitHub Actions macOS runner label'
+        required: false
+        type: string
+        default: 'macos-latest'
+      arch:
+        description: 'Architecture label for archive names (arm64, x64, universal)'
+        required: false
+        type: string
+        default: 'arm64'
+      formats:
+        description: 'Comma-separated output formats from {app,zip,dmg,pkg}'
+        required: false
+        type: string
+        default: 'app,zip,dmg,pkg'
+      version:
+        description: 'Explicit version string (empty = auto-detect from Cargo metadata)'
+        required: false
+        type: string
+        default: ''
+      verify_tag:
+        description: 'If set, verify Cargo.toml workspace version matches this tag (vX.Y.Z)'
+        required: false
+        type: string
+        default: ''
+      brew_packages:
+        description: 'Optional space-separated Homebrew packages to install before packaging'
+        required: false
+        type: string
+        default: ''
+      build_command:
+        description: 'Optional custom build command (non-Cargo projects); empty lets package-macos.py run cargo build'
+        required: false
+        type: string
+        default: ''
+      binary_path:
+        description: 'Optional prebuilt executable path passed to --binary'
+        required: false
+        type: string
+        default: ''
+      cargo_target:
+        description: 'Optional Rust target triple for cargo build'
+        required: false
+        type: string
+        default: ''
+      use_sccache:
+        description: 'Enable sccache for Rust builds'
+        required: false
+        type: boolean
+        default: true
+      cargo_about_version:
+        description: 'Optional cargo-about version to install for THIRD-PARTY-NOTICES.txt'
+        required: false
+        type: string
+        default: ''
+      entitlements:
+        description: 'Optional entitlements plist path for hardened runtime signing'
+        required: false
+        type: string
+        default: ''
+      packager_script:
+        description: 'Path to package-macos.py'
+        required: false
+        type: string
+        default: 'scripts/package-macos.py'
+      test_script:
+        description: 'Path to test-macos-installer.py'
+        required: false
+        type: string
+        default: 'scripts/test-macos-installer.py'
+      run_installer_test:
+        description: 'Run the macOS installer lifecycle verification on the disposable runner'
+        required: false
+        type: boolean
+        default: true
+      artifact_name:
+        description: 'Uploaded GitHub Actions artifact name'
+        required: false
+        type: string
+        default: 'macos'
+    secrets:
+      APPLE_CERTIFICATE_P12:
+        description: 'Base64-encoded Developer ID Application .p12 certificate (optional)'
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        description: 'Password for APPLE_CERTIFICATE_P12 (optional)'
+        required: false
+      APPLE_SIGNING_IDENTITY:
+        description: 'Developer ID Application identity name (optional)'
+        required: false
+      APPLE_INSTALLER_CERTIFICATE_P12:
+        description: 'Base64-encoded Developer ID Installer .p12 certificate for .pkg (optional)'
+        required: false
+      APPLE_INSTALLER_CERTIFICATE_PASSWORD:
+        description: 'Password for APPLE_INSTALLER_CERTIFICATE_P12 (optional)'
+        required: false
+      APPLE_INSTALLER_SIGNING_IDENTITY:
+        description: 'Developer ID Installer identity name for .pkg (optional)'
+        required: false
+      APPLE_ID:
+        description: 'Apple ID email for notarytool (optional)'
+        required: false
+      APPLE_APP_PASSWORD:
+        description: 'App-specific password for notarytool (optional)'
+        required: false
+      APPLE_TEAM_ID:
+        description: 'Apple Developer Team ID for notarytool (optional)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: macOS bundle and installers (${{ inputs.arch }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Verify release tag matches workspace version
+        if: inputs.verify_tag != ''
+        shell: bash
+        env:
+          VERIFY_TAG: ${{ inputs.verify_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+          tag = os.environ["VERIFY_TAG"]
+          toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', toml)
+          if not m:
+              raise SystemExit("No [workspace.package] version in Cargo.toml")
+          ver = m.group(1)
+          if tag != f"v{ver}":
+              raise SystemExit(f"Tag {tag} does not match workspace version {ver}")
+          print(f"Verified tag {tag} == v{ver}")
+          PY
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: inputs.use_sccache
+
+      - name: Configure sccache env
+        if: inputs.use_sccache
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        if: inputs.cargo_about_version != ''
+        with:
+          tool: cargo-about@${{ inputs.cargo_about_version }}
+
+      - name: Install Homebrew packaging dependencies
+        if: inputs.brew_packages != ''
+        shell: bash
+        env:
+          BREW_PACKAGES: ${{ inputs.brew_packages }}
+        run: |
+          set -euo pipefail
+          # Intentional word splitting for space-separated formula list.
+          brew install $BREW_PACKAGES
+
+      - name: Custom build command
+        if: inputs.build_command != ''
+        shell: bash
+        env:
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: |
+          set -euo pipefail
+          eval "$BUILD_COMMAND"
+
+      - name: Import Apple signing certificates (optional)
+        shell: bash
+        env:
+          APP_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APP_P12_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          INST_P12: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_P12 }}
+          INST_P12_PASS: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APP_P12:-}" ] && [ -z "${INST_P12:-}" ]; then
+            echo "No Apple signing certificates configured; using ad-hoc signing."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/build-signing.keychain-db"
+          KC_PASS="$(openssl rand -hex 24)"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          if [ -n "${APP_P12:-}" ]; then
+            printf '%s' "$APP_P12" | base64 --decode > "$RUNNER_TEMP/app-cert.p12"
+            security import "$RUNNER_TEMP/app-cert.p12" -P "${APP_P12_PASS:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            rm -f "$RUNNER_TEMP/app-cert.p12"
+          fi
+          if [ -n "${INST_P12:-}" ]; then
+            printf '%s' "$INST_P12" | base64 --decode > "$RUNNER_TEMP/installer-cert.p12"
+            security import "$RUNNER_TEMP/installer-cert.p12" -P "${INST_P12_PASS:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            rm -f "$RUNNER_TEMP/installer-cert.p12"
+          fi
+          security list-keychain -d user -s "$KEYCHAIN" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN"
+          echo "MACOS_SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Package macOS bundle and installers
+        shell: bash
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          MACOS_INSTALLER_SIGN_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PACKAGER_SCRIPT: ${{ inputs.packager_script }}
+          CONFIG_PATH: ${{ inputs.config }}
+          ARCH: ${{ inputs.arch }}
+          FORMATS: ${{ inputs.formats }}
+          VERSION: ${{ inputs.version }}
+          BINARY_PATH: ${{ inputs.binary_path }}
+          CARGO_TARGET: ${{ inputs.cargo_target }}
+          ENTITLEMENTS: ${{ inputs.entitlements }}
+        run: |
+          set -euo pipefail
+          args=(
+            "$PACKAGER_SCRIPT"
+            --config "$CONFIG_PATH"
+            --arch "$ARCH"
+            --formats "$FORMATS"
+            --output artifacts/macos
+          )
+          if [ -n "${VERSION:-}" ]; then
+            args+=(--version "$VERSION")
+          fi
+          if [ -n "${BINARY_PATH:-}" ]; then
+            args+=(--binary "$BINARY_PATH")
+          fi
+          if [ -n "${CARGO_TARGET:-}" ]; then
+            args+=(--cargo-target "$CARGO_TARGET")
+          fi
+          if [ -n "${ENTITLEMENTS:-}" ]; then
+            args+=(--entitlements "$ENTITLEMENTS")
+          fi
+          if [ -n "${MACOS_SIGN_IDENTITY:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            args+=(--notarize)
+          fi
+          python3 "${args[@]}"
+
+          # Record resolved version for downstream verification step.
+          resolved_version="$VERSION"
+          if [ -z "$resolved_version" ]; then
+            resolved_version="$(python3 - "$CONFIG_PATH" <<'PY'
+          import json, pathlib, subprocess, sys
+          cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if cfg.get("version"):
+              print(cfg["version"])
+          else:
+              meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
+              pkg = cfg["cargo_package"]
+              print(next(p["version"] for p in meta["packages"] if p["name"] == pkg))
+          PY
+            )"
+          fi
+          echo "PACKAGED_VERSION=$resolved_version" >> "$GITHUB_ENV"
+
+      - name: Installer lifecycle verification on disposable runner
+        if: inputs.run_installer_test
+        shell: bash
+        env:
+          TEST_SCRIPT: ${{ inputs.test_script }}
+          CONFIG_PATH: ${{ inputs.config }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          python3 "$TEST_SCRIPT" \
+            --config "$CONFIG_PATH" \
+            --dist artifacts/macos \
+            --version "$PACKAGED_VERSION" \
+            --arch "$ARCH"
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${MACOS_SIGNING_KEYCHAIN:-}" ] && [ -f "$MACOS_SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$MACOS_SIGNING_KEYCHAIN" || true
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: |
+            artifacts/macos/*.zip
+            artifacts/macos/*.dmg
+            artifacts/macos/*.pkg
+          if-no-files-found: error

@@ -1232,6 +1232,7 @@ fn settings_scenes(look: Look, size: Vec2, out: &Path, index: &Arc<ferrow_index:
             pre: vec!["beta".into(), "17".into()],
         },
         has_setup: true,
+        asset_name: Some("Ferrow-0.1.0-beta.17-setup.exe".into()),
     });
     crate::update::test_can_install(true);
     s.goto("Updates");

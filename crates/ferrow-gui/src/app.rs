@@ -1394,6 +1394,9 @@ impl eframe::App for FerrowApp {
         self.auto_rebuild(&ctx);
         self.updates_on_open(&ctx);
         self.updater.poll();
+        if self.updater.take_should_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // Settings → Service access: results apply whether or not the page is
         // open, and the engine then looks for the service at once.
         if self.access.poll() {
