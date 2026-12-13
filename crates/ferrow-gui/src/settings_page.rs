@@ -1262,7 +1262,7 @@ impl FerrowApp {
                         {
                             let wake = ctx.clone();
                             self.updater
-                                .install(&release.version, move || wake.request_repaint());
+                                .install(&release, move || wake.request_repaint());
                         }
                     } else if ui.add(std_button(&p, "Download", 100.0)).clicked() {
                         platform::open_url(&ferrow_update::release_page(&release.version));

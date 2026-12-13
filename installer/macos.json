@@ -1,0 +1,60 @@
+{
+  "app_name": "Ferrow",
+  "display_name": "Ferrow",
+  "binary_name": "ferrow-gui",
+  "archive_prefix": "ferrow",
+  "bundle_id": "com.github.rennerdo30.ferrow",
+  "cargo_package": "ferrow-gui",
+  "min_macos": "14.0",
+  "category": "public.app-category.utilities",
+  "formats": ["app", "zip", "dmg", "pkg"],
+  "version_args": ["--version"],
+  "version_output_template": "ferrow-gui {version}",
+  "icon": {
+    "name": "Ferrow",
+    "png": "crates/ferrow-gui/assets/logo-256.png"
+  },
+  "licenses": {
+    "files": ["LICENSE"]
+  },
+  "extra_binaries": [
+    {
+      "name": "ferrow",
+      "cargo_package": "ferrow",
+      "destination": "Contents/MacOS/ferrow",
+      "required": true,
+      "forbid_non_system_dylibs": true,
+      "version_args": ["--version"],
+      "version_output_template": "ferrow {version}"
+    },
+    {
+      "name": "ferrowd",
+      "cargo_package": "ferrowd",
+      "destination": "Contents/MacOS/ferrowd",
+      "required": true,
+      "forbid_non_system_dylibs": true,
+      "version_args": ["--version"],
+      "version_output_template": "ferrowd {version}"
+    }
+  ],
+  "extra_resources": [
+    {
+      "source": "packaging/launchd/com.github.rennerdo30.ferrowd.plist",
+      "destination": "Contents/Resources/com.github.rennerdo30.ferrowd.plist"
+    }
+  ],
+  "info_plist": {
+    "NSHighResolutionCapable": true,
+    "NSSupportsAutomaticGraphicsSwitching": true
+  },
+  "dmg": {
+    "volume_name": "Ferrow {version}",
+    "include_license": true
+  },
+  "pkg": {
+    "identifier": "com.github.rennerdo30.ferrow.pkg",
+    "install_location": "/Applications",
+    "allow_current_user_home": true,
+    "allow_local_system": true
+  }
+}
