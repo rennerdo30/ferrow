@@ -455,6 +455,11 @@ struct LoggingPropertyStore {
     row: i32,
 }
 
+// SAFETY: `LoggingPropertyStore` forwards every COM call to the inner
+// `IPropertyStore` returned by `MemoryRowset` in the same COM apartment.
+unsafe impl Send for LoggingPropertyStore {}
+unsafe impl Sync for LoggingPropertyStore {}
+
 fn property_key_name(key: *const PROPERTYKEY) -> String {
     if key.is_null() {
         return "null".to_owned();
@@ -1344,7 +1349,15 @@ pub fn verify_rowset(rows: &IRowset, expected_name: &str) -> Result<()> {
         let name = &data[6];
         let name_ok = name.status == 0
             && name.value.Anonymous.Anonymous.vt == VT_BSTR
-            && name.value.Anonymous.Anonymous.Anonymous.bstrVal.to_string() == expected_name;
+            && name
+                .value
+                .Anonymous
+                .Anonymous
+                .Anonymous
+                .bstrVal
+                .display()
+                .to_string()
+                == expected_name;
         let path_ok = data[2].status == 0
             && data[2].value.Anonymous.Anonymous.vt == VT_BSTR
             && data[2]
@@ -1353,6 +1366,7 @@ pub fn verify_rowset(rows: &IRowset, expected_name: &str) -> Result<()> {
                 .Anonymous
                 .Anonymous
                 .bstrVal
+                .display()
                 .to_string()
                 .ends_with(expected_name);
         for cell in &mut data {
