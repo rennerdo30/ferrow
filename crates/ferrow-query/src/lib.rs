@@ -581,6 +581,9 @@ const SWITCH_FRACTION: usize = 8;
 /// this fraction of the index (names in name order are random memory
 /// accesses).
 const ARENA_SWITCH_FRACTION: usize = 64;
+/// A page that is not expected to fill before the switch gets only this
+/// fraction of the walk, in case its hits are all at the front.
+const FRONT_FRACTION: usize = 128;
 /// The pass stops at each name with the anchor and tests the entry. If every
 /// name had it, that would cost about as much as walking this fraction more.
 const ANCHOR_WALK_FRACTION: usize = 4;
@@ -717,14 +720,24 @@ fn plan_page<'a, M: EntryMatcher>(
         }
     }
     let mut plan = keep_walking(anchored, sampled);
-    plan.now = match limit {
+    match limit {
         // Every candidate is visited; skip only when most pass anyway.
-        None => passed * 2 < sampled,
-        // Expected visits to fill the page: limit / hit rate.
+        None => plan.now = passed * 2 < sampled,
         Some(limit) => {
-            hits == 0 || (limit.saturating_mul(sampled) / hits).min(candidates) > plan.walk
+            // Expected visits to fill the page: limit / hit rate.
+            let visits = match hits {
+                0 => usize::MAX,
+                _ => (limit.saturating_mul(sampled) / hits).min(candidates),
+            };
+            if visits > n / SWITCH_FRACTION {
+                plan.now = true;
+            } else if visits > plan.walk {
+                // That is if the hits are spread evenly. They can be all at
+                // the front too: the newest files, sorted by date.
+                plan.walk = n / FRONT_FRACTION;
+            }
         }
-    };
+    }
     Some(plan)
 }
 
@@ -1360,6 +1373,32 @@ mod tests {
         assert!(anchor && walk > n / 16, "two names of five: {walk}");
         let (walk, anchor) = plan(&general("path:src 報告"));
         assert!(anchor && walk < n / 60, "one name of a thousand: {walk}");
+    }
+
+    /// The bits are only made at once when the page would need an eighth of
+    /// the index even with evenly spread hits. Below that its hits may all be
+    /// at the front, so that is looked at first.
+    #[test]
+    fn a_page_that_may_fill_early_looks_at_the_front_first() {
+        let index = clustered();
+        let n = index.len();
+        let cancel = CancelToken::new();
+        // One name of about 1,250 has the word.
+        let matcher = general("path:root 報告");
+        let plan = |limit| {
+            let plan = plan_page(&index, &matcher, n, Some(limit), &cancel).unwrap();
+            (plan.now, plan.walk)
+        };
+        let (now, walk) = plan(1);
+        assert!(!now && walk >= n / ARENA_SWITCH_FRACTION, "{walk}");
+        assert_eq!(plan(5), (false, n / FRONT_FRACTION));
+        assert!(plan(100).0);
+        // Without a hit in the sample there is nothing to wait for.
+        assert!(
+            plan_page(&index, &general("path:x 報告"), n, Some(5), &cancel)
+                .unwrap()
+                .now
+        );
     }
 
     #[test]
