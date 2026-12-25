@@ -90,9 +90,14 @@ Windows MFT/USN journal).
     swapped nesting`). Until 0.1.0-beta.25 the rescan came at once, and
     deleting a folder tree and creating files was enough to cause it.
 
-    Within a batch, a file waits for the new folder it is in, and what is
-    gone goes last: a folder that moved out of a deleted one is moved with
-    all it holds, not dropped with it.
+    An overgrown delta waits for this too, and its 40 s start afterwards.
+    The cap: when such waits follow each other for more than 40 s and the
+    delta is past twice the hard limit, the volumes are rescanned.
+
+    Within a batch, whatever is in a new folder waits for that folder, and
+    what is gone goes last: a folder that moved out of a deleted one is moved
+    with all it holds, not dropped with it. What is below a folder that has
+    to wait is applied at the old place and moves with the folder later.
 
     These still read the drives again: a journal reset or overrun, a
     moved-in folder that could not be read, a request by an administrator,
@@ -507,7 +512,7 @@ service-only: the index lists every file name on the machine.
   - **What it holds:** record numbers only, 8 bytes each, in two lists per volume: changed records the index shows, and records of `index.bin` it no longer shows (deleted, or moved out of the index).
   - **When:** the position lags by 64 MiB or a quarter of the journal, at most once a minute; or after 12 hours. Not while a folder is being read, a change waits for another, or a large folder move waits for its merge.
   - **At start:** the service reads each of these records again, as if the journal had named them, before it follows the journal from the newer position. Records that were gone are only taken out: the journal names each one that has come back since. Until this is done (the log says how long it took) searches show the files as `index.bin` has them.
-  - **Refused** (damaged, or for another index, options, journal, or older than `live.bin`): the start uses `live.bin` alone. It is deleted when a scan or a merge replaces `index.bin`.
+  - **Refused** (damaged, or for another index, options, journal, or older than `live.bin`): the start uses `live.bin` alone. It is deleted when a scan or a merge replaces `index.bin`, except when the new index is served without live updates: then the old file stays and is refused at the next start.
   - **More than 500,000 changed records** are not saved. A merge writes a new `index.bin` instead.
   - Until 0.1.0-beta.25 every such step was a merge: on a PC with 17.5 million files about 3 GB written every 15 minutes.
 - **Otherwise it scans**, with the reason in the log: "startup scan: …".
