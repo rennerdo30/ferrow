@@ -74,12 +74,30 @@ Windows MFT/USN journal).
     while a rescan is waiting (the rescan still follows). Once its duty
     share allows it to start, it waits for an index save at most 40 s, and
     for folder reads until they end (each ends within its 40 s limit;
-    hidden entries hold no extra memory, so they never cause a rescan). A
-    folder
-    moved below a folder that was inside it waits in its batch until that
-    one has moved out; if that move is not reported yet, the volumes are
-    rescanned (`folders swapped nesting`), because placing it would hang it
-    below itself.
+    hidden entries hold no extra memory, so they never cause a rescan).
+
+    A file or folder whose new parent the index still has below its old
+    place (a folder moved below one that was inside it; a deleted folder
+    tree whose file records NTFS gave to new files and folders) cannot be
+    placed yet: it would hang below itself. It waits in its batch until the
+    folder between the two has moved. When the batch does not hold that
+    move, the service reads the folders between the two again (one file
+    record each) and applies what it finds. When that does not help either
+    (a folder nobody has reported yet), the change keeps its old place and
+    is tried again with every batch and every second. Compactions and saves
+    wait meanwhile, so the saved journal position never claims a change that
+    is not applied. Only after 30 s are the volumes rescanned (`folders
+    swapped nesting`). Until 0.1.0-beta.25 the rescan came at once, and
+    deleting a folder tree and creating files was enough to cause it.
+
+    An overgrown delta waits for this too, and its 40 s start afterwards.
+    The cap: when such waits follow each other for more than 40 s and the
+    delta is past twice the hard limit, the volumes are rescanned.
+
+    Within a batch, whatever is in a new folder waits for that folder, and
+    what is gone goes last: a folder that moved out of a deleted one is moved
+    with all it holds, not dropped with it. What is below a folder that has
+    to wait is applied at the old place and moves with the folder later.
 
     These still read the drives again: a journal reset or overrun, a
     moved-in folder that could not be read, a request by an administrator,

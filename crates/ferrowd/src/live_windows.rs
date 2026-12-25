@@ -1493,6 +1493,7 @@ fn run_session(
             }
             let load = Load {
                 prompt: live.adoptions_pending(),
+                settling: live.settling(),
                 ..Load::of(
                     live.delta_len(),
                     hard_delta,
@@ -1680,12 +1681,13 @@ fn run_session(
                 None => {}
             }
             // Wake for a pending rescan or compaction, for a view that is
-            // owed but held back by the duty gate, and to check on a folder
-            // read that may be stuck.
+            // owed but held back by the duty gate, to check on a folder read
+            // that may be stuck, and to place changes that wait for another.
             let wake = [
                 rescan.wake_at(Instant::now(), load),
                 gate.wake_at(),
                 live.next_walk_deadline(),
+                live.next_settle(),
                 // Only a deadline ahead: once due, the refresh was asked for
                 // (a merge then wakes the maintainer itself).
                 (refresh_possible && lagging)
@@ -1776,7 +1778,7 @@ fn run_session(
                 walker = Walker::start(generation, devices.clone(), tx.clone());
             }
             outcome.absorb(expired);
-            if !changes.is_empty() {
+            if !changes.is_empty() || live.settle_due(Instant::now()) {
                 outcome.absorb(live.apply(&changes, &volumes));
             }
             // Applied: the index now holds every change before these.
