@@ -581,13 +581,14 @@ const SWITCH_FRACTION: usize = 8;
 /// this fraction of the index (names in name order are random memory
 /// accesses).
 const ARENA_SWITCH_FRACTION: usize = 64;
-/// A page that is not expected to fill before the switch gets only this
-/// fraction of the walk, in case its hits are all at the front.
+/// A page that is not expected to fill before that switch, but within
+/// [`SWITCH_FRACTION`], gets only this fraction of the walk: its hits may all
+/// be at the front. (One that would need even more gets no walk at all.)
 const FRONT_FRACTION: usize = 128;
 /// The pass stops at each name with the anchor and tests the entry. If every
 /// name had it, that would cost at most as much as walking this fraction more.
 /// (With a quarter, words of 10 to 30 % of the names gave up the walk too
-/// early: up to three times the work of the walk alone.)
+/// early: often more than twice the work of the walk alone.)
 const ANCHOR_WALK_FRACTION: usize = 2;
 /// With at most this many marked entries (and at most 1 in
 /// [`FEW_HITS_SHARE`]), testing and sorting them is cheaper than looking for
