@@ -1192,7 +1192,9 @@ fn maintain(
         };
         let mut tables_current = false;
         if let Some(path) = tables.as_deref() {
-            forget_changes(path);
+            if base.file_checksum().is_some() {
+                forget_changes(path);
+            }
             if can_save_tables && let Some(saved) = save_tables(path, &live, fingerprint, &facts) {
                 live.replace_tables(saved);
                 tables_current = true;
@@ -1487,6 +1489,8 @@ fn run_session(
     // run: tables that could not be saved at the start wait one retry gap.
     let mut refresh_failures: u32 = u32::from(saved_at.iter().any(|s| s.0 == u64::MAX));
     let mut next_refresh = Instant::now() + refresh_retry(refresh_failures);
+    // Merges in a row that could not write the index file.
+    let mut merge_failures: u32 = 0;
     let refresh_possible = can_save_tables && tables.is_some() && persist.is_some();
     // Each journal's size, which bounds how far the saved position may lag.
     // Each journal's configured maximum size (what it keeps before dropping
@@ -1576,9 +1580,11 @@ fn run_session(
                 && let Some(changes) = live.changed_records()
             {
                 let count: usize = changes.iter().map(saved::VolumeChanges::len).sum();
-                if count > saved::MAX_SAVED_CHANGES {
-                    // One attempt per retry gap, whatever its outcome (a
-                    // merge reports its own below).
+                if count > saved::MAX_SAVED_CHANGES || base.file_checksum().is_none() {
+                    // Too many, or the index is not in its file (it could not
+                    // be written before): a merge writes it. One attempt per
+                    // retry gap, whatever its outcome (a merge reports its
+                    // own below).
                     next_refresh = Instant::now() + refresh_retry(refresh_failures + 1);
                     rescan.request(Reason::compact(REASON_REFRESH));
                 } else {
@@ -1732,9 +1738,13 @@ fn run_session(
                     if let Some(took) = took {
                         // The merged index replaced the file: tables and
                         // changes saved for the old one no longer match it.
-                        if let Some(path) = tables {
+                        // (One that stayed in memory replaced nothing.)
+                        if let Some(path) = tables
+                            && live.base().file_checksum().is_some()
+                        {
                             forget_changes(path);
                         }
+                        merge_failures = 0;
                         base_at = applied.clone();
                         tables_current = tables_written;
                         if tables_written {
@@ -1763,20 +1773,20 @@ fn run_session(
                         ));
                         log_memory("after compaction", Some(&live), &base, store);
                     } else {
-                        refresh_failures += 1;
+                        merge_failures += 1;
                         // Merges retry within the hour at most: the changes
                         // wait in memory meanwhile (a transient failure, a
                         // file held by a scanner, must not leave them there
-                        // for half a day).
-                        let gap = refresh_retry(refresh_failures).min(MAX_MERGE_RETRY);
-                        next_refresh = Instant::now() + gap;
+                        // for half a day). The changed records go on being
+                        // saved: that needs little room.
+                        let gap = refresh_retry(merge_failures).min(MAX_MERGE_RETRY);
                         rescan.failed(Instant::now(), gap, why.clone());
                         STATE.merge_blocked(Some(format!(
                             "the merge in memory failed ({why}); tried again in {} min",
                             gap.as_secs() / 60
                         )));
                         // Once per episode, not per attempt.
-                        if refresh_failures == 1 {
+                        if merge_failures == 1 {
                             eventlog::warn(format!(
                                 "the merge in memory ({why}) failed; the index stays as it is and the merge is tried again in {} min",
                                 gap.as_secs() / 60
@@ -1899,7 +1909,17 @@ fn run_session(
             }
             outcome.absorb(expired);
             if !restored.is_empty() {
-                outcome.absorb(live.replay(&restored, &volumes));
+                let started = Instant::now();
+                let r = live.replay(&restored, &volumes);
+                eventlog::info(format!(
+                    "read {} changed records again in {:.1} s",
+                    restored
+                        .iter()
+                        .map(saved::VolumeChanges::len)
+                        .sum::<usize>(),
+                    started.elapsed().as_secs_f64()
+                ));
+                outcome.absorb(r);
             }
             if !changes.is_empty() || live.settle_due(Instant::now()) {
                 outcome.absorb(live.apply(&changes, &volumes));

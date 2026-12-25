@@ -140,8 +140,8 @@ pub struct VolumeChanges {
     pub journal: (u64, i64),
     /// Changed records the live index shows somewhere, sorted.
     pub present: Vec<u64>,
-    /// Changed records it does not show (deleted, or moved out of the
-    /// index), sorted. The frozen index still has them.
+    /// Records of the frozen index it does not show any more (deleted, or
+    /// moved out of the index), sorted.
     pub absent: Vec<u64>,
 }
 
