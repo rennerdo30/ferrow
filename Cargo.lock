@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "ferrow"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "ferrow-index",
  "ferrow-ipc",
@@ -1117,14 +1117,14 @@ dependencies = [
 
 [[package]]
 name = "ferrow-fixture"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "ferrow-index",
 ]
 
 [[package]]
 name = "ferrow-gui"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "chrono",
  "eframe",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "ferrow-index"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "casefold",
  "crc32fast",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "ferrow-ipc"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "libc",
  "serde",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "ferrow-query"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "chrono",
  "divan",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "ferrow-update"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "ferrowd",
  "serde_json",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "ferrow-walk"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "ferrow-index",
  "rayon",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "ferrow-winsearch"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "ferrow-index",
  "ferrow-ipc",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "ferrowd"
-version = "0.1.0-beta.25"
+version = "0.1.0-beta.26"
 dependencies = [
  "arc-swap",
  "crc32fast",
