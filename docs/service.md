@@ -503,8 +503,15 @@ service-only: the index lists every file name on the machine.
   - the saved position is still inside the journal.
 
   The journal readers then start at the saved positions, and the changes since the save are applied like any other batch.
+- **Moving the position forward (FR-56):** a change journal keeps only its last records (32 MiB by default, less than an hour on a busy PC), so the saved position must follow. The service saves which file records changed since `index.bin` was built, and the position that list is complete up to, in `live-changes.bin` beside it:
+  - **What it holds:** record numbers only, 8 bytes each, in two lists per volume: records the index shows, and records it no longer shows (deleted, or moved out of the index).
+  - **When:** the position lags by 64 MiB or a quarter of the journal, at most once a minute; or after 12 hours. Not while a folder is being read, a change waits for another, or a large folder move waits for its merge.
+  - **At start:** the service reads each of these records again, as if the journal had named them, before it follows the journal from the newer position. Records that were gone are taken out first. A folder that has come back since is read like any folder that moves in, not shown with its old contents.
+  - **Refused** (damaged, or for another index, options, journal, or older than `live.bin`): the start uses `live.bin` alone. It is deleted when a scan or a merge replaces `index.bin`.
+  - **More than 500,000 changed records** are not saved. A merge writes a new `index.bin` instead.
+  - Until 0.1.0-beta.25 every such step was a merge: on a PC with 17.5 million files about 3 GB written every 15 minutes.
 - **Otherwise it scans**, with the reason in the log: "startup scan: …".
-- **Crash safety:** a crash between writing the two files leaves a mismatch, so the next start scans. Every value of `live.bin` is checked when it is read.
+- **Crash safety:** a crash between writing `index.bin` and `live.bin` leaves a mismatch, so the next start scans. Every value of `live.bin` and `live-changes.bin` is checked when it is read, and both are replaced by a rename.
 
 **The memory gate (ADR 0007, step 7).**
 

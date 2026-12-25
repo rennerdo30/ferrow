@@ -986,6 +986,25 @@ impl Applied {
     }
 }
 
+/// The records of `source` with some of them gone.
+struct WithoutRecords<'a, S> {
+    source: &'a S,
+    gone: HashSet<(usize, u64)>,
+}
+
+impl<S: RecordSource> RecordSource for WithoutRecords<'_, S> {
+    fn fetch(&self, volume: usize, record: u64) -> Option<RecordState> {
+        if self.gone.contains(&(volume, record)) {
+            return None;
+        }
+        self.source.fetch(volume, record)
+    }
+
+    fn certainly_free(&self, volume: usize, record: u64) -> bool {
+        self.gone.contains(&(volume, record)) || self.source.certainly_free(volume, record)
+    }
+}
+
 /// A folder being read.
 struct Walk {
     id: u64,
@@ -1356,12 +1375,95 @@ impl Live {
 
     /// Whether anything changed since the frozen index: an entry added,
     /// hidden or with new metadata, or a record moved.
-    pub fn has_changes(&self) -> bool {
+    #[cfg(test)]
+    fn has_changes(&self) -> bool {
         !self.delta.is_empty()
             || self.removed_count > 0
             || !self.overrides.is_empty()
             || !self.unsettled.is_empty()
             || self.volumes.iter().any(|v| !v.overlay.is_empty())
+    }
+
+    /// Every record this layer shows differently from the frozen index,
+    /// per volume, for [`Live::replay`] after a restart (the journal
+    /// positions are the caller's). `None` while the state is not only
+    /// "these records changed": folders are being read, a change waits for
+    /// another, or a large move waits for its compaction.
+    pub fn changed_records(&self) -> Option<Vec<crate::saved::VolumeChanges>> {
+        if self.walks_outstanding() || self.settling() || self.adoptions_pending() {
+            return None;
+        }
+        let mut records: Vec<Vec<u64>> = self
+            .volumes
+            .iter()
+            .map(|v| v.overlay.keys().copied().collect())
+            .collect();
+        let mut add = |id: u32| {
+            if let Some((volume, record)) = self.record_of(Loc::Base(id)) {
+                records[volume].push(record);
+            }
+        };
+        for &id in self.overrides.keys() {
+            add(id);
+        }
+        // Entries hidden with a folder above them have no overlay.
+        for (at, &word) in self.removed.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                add(at as u32 * 64 + word.trailing_zeros());
+                word &= word - 1;
+            }
+        }
+        let volumes = records.into_iter().enumerate().map(|(volume, mut all)| {
+            all.sort_unstable();
+            all.dedup();
+            let (absent, present) = all
+                .into_iter()
+                .partition(|&record| self.locations(volume, record).is_empty());
+            crate::saved::VolumeChanges {
+                journal: (0, 0),
+                present,
+                absent,
+            }
+        });
+        Some(volumes.collect())
+    }
+
+    /// Bring a layer just restored over its frozen index up to `saved`, what
+    /// [`Live::changed_records`] gave before the restart. Every record is
+    /// read again, as after a journal record that names it; what changed
+    /// since is in the journal after the saved position.
+    ///
+    /// Two steps, because the frozen index still shows records that were
+    /// gone. First they go; then they are looked at again: a folder that has
+    /// come back meanwhile is read in the background like any folder that
+    /// moves in, not shown with what the frozen index had in it.
+    pub fn replay(
+        &mut self,
+        saved: &[crate::saved::VolumeChanges],
+        source: &impl RecordSource,
+    ) -> Applied {
+        let mut batch: Vec<Change> = Vec::new();
+        let mut absent: Vec<Change> = Vec::new();
+        for (volume, v) in saved.iter().enumerate() {
+            // What a folder shown before the restart holds is on the list
+            // itself: `created` keeps it from being read as a whole.
+            batch.extend(v.present.iter().map(|&record| Change {
+                volume,
+                record,
+                created: true,
+            }));
+            absent.extend(v.absent.iter().map(|&record| Change {
+                volume,
+                record,
+                created: false,
+            }));
+        }
+        let gone: HashSet<(usize, u64)> = absent.iter().map(|c| (c.volume, c.record)).collect();
+        batch.extend_from_slice(&absent);
+        let mut applied = self.apply(&batch, &WithoutRecords { source, gone });
+        applied.absorb(self.apply(&absent, source));
+        applied
     }
 
     /// Bytes of the saved live tables this layer reads through a map.
@@ -6649,6 +6751,7 @@ mod tests {
                 s.spawn(move || {
                     for seed in (1 + part..=20_000).step_by(4) {
                         busy_disk(seed, if seed % 3 == 0 { SLOW } else { QUICK });
+                        restarts_on_a_busy_disk(seed);
                     }
                 });
             }
@@ -6662,6 +6765,90 @@ mod tests {
             r.absorb(live.finish_walk(job.id, Ok(listing.into()), &Ahead(f)));
         }
         assert_no_scan(&r);
+    }
+
+    /// The service stops at any moment and starts from the frozen index, the
+    /// changed records it saved some time before that, and the journal after
+    /// them, while the disk goes on changing: it ends as a scan would.
+    /// Returns how many restarts there were, and how many records that were
+    /// gone when they were saved were back by then.
+    fn restarts_on_a_busy_disk(seed: u64) -> (usize, usize) {
+        let mut w = World::new(seed);
+        w.ntfs = true;
+        let (base, map) = scan(&w.fs, &[]);
+        let start = || Live::new(base.clone(), std::slice::from_ref(&map));
+        let mut live = start();
+        let (mut restarts, mut returned) = (0, 0);
+        // The whole journal, how far it was applied, and the last save with
+        // the position it is complete up to.
+        let mut journal: Vec<Change> = Vec::new();
+        let mut applied = 0;
+        let mut saved = (0, live.changed_records().expect("nothing is read"));
+        for _ in 0..40 {
+            journal.extend(w.busy(6));
+            let to = applied + w.random(journal.len() - applied + 1);
+            let r = live.apply(&batch_of(&journal[applied..to]), &Ahead(&w.fs));
+            read_folders(&mut live, r, &w.fs);
+            applied = to;
+            if w.random(3) == 0
+                && let Some(changes) = live.changed_records()
+            {
+                saved = (applied, changes);
+            }
+            if w.random(6) == 0 {
+                restarts += 1;
+                let absent = saved.1[0].absent.iter();
+                returned += absent.filter(|r| w.fs.0.contains_key(r)).count();
+                live = start();
+                let r = live.replay(&saved.1, &Ahead(&w.fs));
+                read_folders(&mut live, r, &w.fs);
+                applied = saved.0;
+            }
+        }
+        let r = live.apply(&batch_of(&journal[applied..]), &Ahead(&w.fs));
+        read_folders(&mut live, r, &w.fs);
+        assert!(!live.settling(), "seed {seed}: everything is reported");
+        assert_like_a_scan(&live, &w, &format!("seed {seed}"));
+        // And once more with nothing left in the journal.
+        let changes = live.changed_records().expect("nothing is read");
+        let mut again = start();
+        let r = again.replay(&changes, &Ahead(&w.fs));
+        read_folders(&mut again, r, &w.fs);
+        assert_like_a_scan(&again, &w, &format!("seed {seed}, restarted at the end"));
+        (restarts, returned)
+    }
+
+    #[test]
+    fn a_restart_from_the_saved_changes_ends_like_a_scan() {
+        let (mut restarts, mut returned) = (0, 0);
+        for seed in 1..=300 {
+            let (r, b) = restarts_on_a_busy_disk(seed);
+            restarts += r;
+            returned += b;
+        }
+        assert!(restarts > 500, "{restarts} restarts");
+        assert!(returned > 500, "{returned} absent records were back");
+    }
+
+    /// The folder left the index before the save and is back at the start,
+    /// with other contents than the frozen index has for it.
+    #[test]
+    fn a_folder_that_was_gone_when_saved_is_read_when_it_is_back() {
+        let (mut live, base, mut f) = large_move_fixture();
+        f.set(20, DIR_INFO, &[(99, "Docs")]);
+        live.apply(&[change(20, false)], &Ahead(&f));
+        let saved = live.changed_records().expect("nothing is read");
+        assert!(saved[0].present.is_empty());
+        assert_eq!(saved[0].absent, [20, 21, 23, 24], "with all it held");
+        // While the service is off: a file goes, one comes, Docs returns.
+        f.0.remove(&21);
+        f.set(26, file_info(3), &[(20, "new.txt")]);
+        f.set(20, DIR_INFO, &[(5, "Docs")]);
+        let mut again = large_move_fixture().0;
+        let r = again.replay(&saved, &Ahead(&f));
+        assert_eq!(r.walks.len(), 1, "{r:?}");
+        read_folders(&mut again, r, &f);
+        assert_eq!(shown(&again, &base), oracle(&f));
     }
 
     /// A new folder waits for its place, its file is reported meanwhile, and

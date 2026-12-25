@@ -115,6 +115,191 @@ pub fn path_beside(index: &Path) -> std::path::PathBuf {
     index.with_file_name("live.bin")
 }
 
+/// The records changed since an index was built, saved beside its tables so
+/// that a restart does not need the change journal back to that build (it
+/// keeps minutes on a busy volume) and nobody has to write the index again
+/// only to move that position.
+///
+/// File `live-changes.bin` next to `live.bin` (all integers little-endian):
+///
+/// | Field | Type | Notes |
+/// |---|---|---|
+/// | magic | `[u8; 8]` | `FERROWLC` |
+/// | version | `u32` | 1 |
+/// | checksum | `u32` | CRC-32 (IEEE) of everything after this field |
+/// | index_checksum | `u32` | the checksum field of the `index.bin` it belongs to |
+/// | volume count | `u32` | as in `live.bin`, in the same order |
+/// | fingerprint | `u64` | as in `live.bin` |
+/// | per volume | | journal id `u64`, next USN `u64`, counts `u64` × 2, `present` and `absent` `u64` × count |
+///
+/// Only record numbers are saved, not what they hold: a restart reads each
+/// record again, as it does for the records the journal names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VolumeChanges {
+    /// Change journal id and the position these changes are complete up to.
+    pub journal: (u64, i64),
+    /// Changed records the live index shows somewhere, sorted.
+    pub present: Vec<u64>,
+    /// Changed records it does not show (deleted, or moved out of the
+    /// index), sorted. The frozen index still has them.
+    pub absent: Vec<u64>,
+}
+
+impl VolumeChanges {
+    /// How many records changed.
+    #[allow(clippy::len_without_is_empty)] // only counted
+    pub fn len(&self) -> usize {
+        self.present.len() + self.absent.len()
+    }
+}
+
+const CHANGES_MAGIC: [u8; 8] = *b"FERROWLC";
+const CHANGES_VERSION: u32 = 1;
+/// More changed records than this are not saved (a restart reads each one
+/// again): a merge brings the saved index up to date instead.
+pub const MAX_SAVED_CHANGES: usize = 500_000;
+/// A record number is 48 bits.
+const RECORD_LIMIT: u64 = 1 << 48;
+
+/// Where the changes that go with the tables at `tables` are saved.
+pub fn changes_beside(tables: &Path) -> std::path::PathBuf {
+    tables.with_file_name("live-changes.bin")
+}
+
+/// Save `volumes` to `path` atomically.
+pub fn write_changes(
+    path: &Path,
+    index_checksum: u32,
+    fingerprint: u64,
+    volumes: &[VolumeChanges],
+) -> io::Result<()> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&index_checksum.to_le_bytes());
+    body.extend_from_slice(&(volumes.len() as u32).to_le_bytes());
+    body.extend_from_slice(&fingerprint.to_le_bytes());
+    for v in volumes {
+        let head = [
+            v.journal.0,
+            v.journal.1 as u64,
+            v.present.len() as u64,
+            v.absent.len() as u64,
+        ];
+        for value in head.iter().chain(&v.present).chain(&v.absent) {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let (tmp, mut file) = create_temporary(path)?;
+    let written = (|| -> io::Result<()> {
+        file.write_all(&CHANGES_MAGIC)?;
+        file.write_all(&CHANGES_VERSION.to_le_bytes())?;
+        file.write_all(&crc32fast::hash(&body).to_le_bytes())?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Read and check the changes at `path` for the tables in `volumes`: saved
+/// for the same index and options, from the same journals, and not behind
+/// the tables. A damaged file is refused, never trusted.
+pub fn read_changes(
+    path: &Path,
+    index_checksum: u32,
+    fingerprint: u64,
+    volumes: &[SavedVolume],
+) -> Result<Vec<VolumeChanges>, Refused> {
+    let map = match map_file(path) {
+        Ok(map) => map,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Refused::Missing),
+        Err(e) => return Err(Refused::Io(e)),
+    };
+    if map.len() < CHECKSUM_START || map[..8] != CHANGES_MAGIC {
+        return Err(Refused::Corrupt("not a live changes file"));
+    }
+    let mut r = Reader { map: &map, at: 8 };
+    if r.u32()? != CHANGES_VERSION {
+        return Err(Refused::Stale("another version"));
+    }
+    if r.u32()? != crc32fast::hash(&map[CHECKSUM_START..]) {
+        return Err(Refused::Corrupt("checksum mismatch"));
+    }
+    if r.u32()? != index_checksum {
+        return Err(Refused::Stale("saved for another index"));
+    }
+    if r.u32()? as usize != volumes.len() {
+        return Err(Refused::Stale("other volumes"));
+    }
+    if r.u64()? != fingerprint {
+        return Err(Refused::Stale("other roots, excludes or options"));
+    }
+    let mut out = Vec::with_capacity(volumes.len());
+    let mut left = MAX_SAVED_CHANGES as u64;
+    for v in volumes {
+        let journal = (r.u64()?, r.u64()? as i64);
+        if journal.0 != v.journal.0 || journal.1 < v.journal.1 {
+            return Err(Refused::Stale("saved from another change journal"));
+        }
+        let counts = [r.count(left)?, r.count(left)?];
+        left = left
+            .checked_sub((counts[0] + counts[1]) as u64)
+            .ok_or(Refused::Corrupt("count out of range"))?;
+        let mut lists = [Vec::new(), Vec::new()];
+        for (list, count) in lists.iter_mut().zip(counts) {
+            list.reserve_exact(count);
+            for _ in 0..count {
+                list.push(r.u64()?);
+            }
+            if list.windows(2).any(|w| w[0] >= w[1])
+                || list.last().is_some_and(|&last| last >= RECORD_LIMIT)
+            {
+                return Err(Refused::Corrupt("record list"));
+            }
+        }
+        let [present, absent] = lists;
+        if absent.iter().any(|r| present.binary_search(r).is_ok()) {
+            return Err(Refused::Corrupt("record list"));
+        }
+        out.push(VolumeChanges {
+            journal,
+            present,
+            absent,
+        });
+    }
+    if r.at != map.len() {
+        return Err(Refused::Corrupt("unexpected trailing bytes"));
+    }
+    Ok(out)
+}
+
+/// A new temporary file beside `path`, to be renamed over it.
+fn create_temporary(path: &Path) -> io::Result<(std::path::PathBuf, std::fs::File)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp = parent.join(format!(
+        ".ferrow-live-{}-{:016x}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&tmp)?;
+    Ok((tmp, file))
+}
+
 /// A stable 64-bit FNV-1a hash of what a scan was made with: a different
 /// root, exclude or option makes the saved tables useless.
 pub fn fingerprint(parts: &[&[u8]]) -> u64 {
@@ -175,25 +360,7 @@ impl<W: Write> Out<W> {
 
 /// Save `tables` to `path` atomically, streamed through a small buffer.
 pub fn write(path: &Path, tables: &SavedRef<'_>) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let tmp = parent.join(format!(
-        ".ferrow-live-{}-{:016x}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&tmp)?;
+    let (tmp, file) = create_temporary(path)?;
     let written = (|| -> io::Result<()> {
         let mut head = io::BufWriter::with_capacity(1 << 20, file);
         head.write_all(&MAGIC)?;
@@ -604,6 +771,90 @@ mod tests {
         // Missing: said so.
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(read(&path, 77, 4, 99), Err(Refused::Missing)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_round_trip_and_are_refused_when_stale_or_damaged() {
+        let dir = std::env::temp_dir().join(format!("ferrowd-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = changes_beside(&path_beside(&dir.join("index.bin")));
+        let volume = |journal| SavedVolume {
+            device: r"\\?\Volume{1}".into(),
+            serial: 3,
+            journal,
+            record_size: 1024,
+            entries: 4,
+            excluded: vec![],
+            roots: vec![5],
+            record_base: Vec::new().into(),
+            link_records: Vec::new().into(),
+            link_ids: Vec::new().into(),
+        };
+        let tables = [volume((11, 100)), volume((12, 200))];
+        let changes = [
+            VolumeChanges {
+                journal: (11, 150),
+                present: vec![20, 21, RECORD_LIMIT - 1],
+                absent: vec![7, 22],
+            },
+            VolumeChanges {
+                journal: (12, 200),
+                ..VolumeChanges::default()
+            },
+        ];
+        assert!(matches!(
+            read_changes(&path, 77, 99, &tables),
+            Err(Refused::Missing)
+        ));
+        write_changes(&path, 77, 99, &changes).unwrap();
+        assert_eq!(read_changes(&path, 77, 99, &tables).unwrap(), changes);
+        // For another index, other options, other volumes, another journal,
+        // or tables that are newer: refused.
+        let stale = |checksum, fingerprint, tables: &[SavedVolume]| {
+            matches!(
+                read_changes(&path, checksum, fingerprint, tables),
+                Err(Refused::Stale(_))
+            )
+        };
+        assert!(stale(78, 99, &tables) && stale(77, 98, &tables) && stale(77, 99, &tables[..1]));
+        assert!(stale(77, 99, &[volume((10, 100)), volume((12, 200))]));
+        assert!(stale(77, 99, &[volume((11, 151)), volume((12, 200))]));
+        // A flipped byte anywhere, or a cut: refused.
+        let bytes = std::fs::read(&path).unwrap();
+        for at in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            assert!(
+                read_changes(&path, 77, 99, &tables).is_err(),
+                "flip at {at}"
+            );
+            std::fs::write(&path, &bytes[..at]).unwrap();
+            assert!(read_changes(&path, 77, 99, &tables).is_err(), "cut at {at}");
+        }
+        // Lists no writer makes, with a good checksum.
+        for (present, absent) in [
+            (vec![21, 20], vec![]),
+            (vec![20, 20], vec![]),
+            (vec![20], vec![20]),
+            (vec![RECORD_LIMIT], vec![]),
+            ((0..=MAX_SAVED_CHANGES as u64).collect(), vec![]),
+        ] {
+            let bad = VolumeChanges {
+                journal: (11, 150),
+                present,
+                absent,
+            };
+            write_changes(&path, 77, 99, &[bad, changes[1].clone()]).unwrap();
+            assert!(matches!(
+                read_changes(&path, 77, 99, &tables),
+                Err(Refused::Corrupt(_))
+            ));
+        }
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left, 1, "no temporary file stays");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
