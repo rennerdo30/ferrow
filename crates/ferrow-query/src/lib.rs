@@ -585,8 +585,10 @@ const ARENA_SWITCH_FRACTION: usize = 64;
 /// fraction of the walk, in case its hits are all at the front.
 const FRONT_FRACTION: usize = 128;
 /// The pass stops at each name with the anchor and tests the entry. If every
-/// name had it, that would cost about as much as walking this fraction more.
-const ANCHOR_WALK_FRACTION: usize = 4;
+/// name had it, that would cost at most as much as walking this fraction more.
+/// (With a quarter, words of 10 to 30 % of the names gave up the walk too
+/// early: up to three times the work of the walk alone.)
+const ANCHOR_WALK_FRACTION: usize = 2;
 /// With at most this many marked entries (and at most 1 in
 /// [`FEW_HITS_SHARE`]), testing and sorting them is cheaper than looking for
 /// them along the whole order.
