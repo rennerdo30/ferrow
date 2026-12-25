@@ -90,9 +90,14 @@ Windows MFT/USN journal).
     swapped nesting`). Until 0.1.0-beta.25 the rescan came at once, and
     deleting a folder tree and creating files was enough to cause it.
 
-    Within a batch, a file waits for the new folder it is in, and what is
-    gone goes last: a folder that moved out of a deleted one is moved with
-    all it holds, not dropped with it.
+    An overgrown delta waits for this too, and its 40 s start afterwards.
+    The cap: when such waits follow each other for more than 40 s and the
+    delta is past twice the hard limit, the volumes are rescanned.
+
+    Within a batch, whatever is in a new folder waits for that folder, and
+    what is gone goes last: a folder that moved out of a deleted one is moved
+    with all it holds, not dropped with it. What is below a folder that has
+    to wait is applied at the old place and moves with the folder later.
 
     These still read the drives again: a journal reset or overrun, a
     moved-in folder that could not be read, a request by an administrator,

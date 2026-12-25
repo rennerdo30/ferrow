@@ -23,7 +23,7 @@
 //! The logic here is platform-independent; the journal readers and record
 //! fetching live in `live_windows`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -420,8 +420,10 @@ pub struct Load {
     /// Folders are being read.
     pub walks: bool,
     /// Changes wait for the move of a folder that is not reported yet
-    /// ([`Live::settling`]): a compaction waits too. That ends by itself
-    /// within [`SETTLE_PATIENCE`], so it is never a reason to rescan.
+    /// ([`Live::settling`]): a compaction waits too, and its patience starts
+    /// after that. Each wait ends within [`SETTLE_PATIENCE`], so only a
+    /// [`Load::severe`] delta behind waits that follow each other for longer
+    /// is a reason to rescan.
     pub settling: bool,
     /// The index is being saved to disk (the saver holds the old index).
     pub saving: bool,
@@ -462,6 +464,8 @@ pub struct Maintenance {
     duty_earliest: Instant,
     /// Since when the delta has been past its hard limit (without a break).
     urgent_since: Option<Instant>,
+    /// Since when changes wait without a break ([`Load::settling`]).
+    settling_since: Option<Instant>,
     /// After a merge failed (its file could not be written: a full disk), no
     /// merge starts before this, urgent or prompt alike.
     blocked_until: Option<Instant>,
@@ -479,6 +483,7 @@ impl Maintenance {
             compact_earliest: now + MIN_COMPACT_GAP,
             duty_earliest: now,
             urgent_since: None,
+            settling_since: None,
             prompt_since: None,
             blocked_until: None,
         }
@@ -566,7 +571,12 @@ impl Maintenance {
     /// always wait for folder reads to end (they hold no extra memory, and a
     /// rescan is what their merge replaces).
     pub fn due(&mut self, now: Instant, load: Load) -> Option<Due> {
-        self.urgent_since = if load.urgent {
+        self.settling_since = if load.settling {
+            self.settling_since.or(Some(now))
+        } else {
+            None
+        };
+        self.urgent_since = if load.urgent && !load.settling {
             self.urgent_since.or(Some(now))
         } else {
             None
@@ -591,6 +601,14 @@ impl Maintenance {
             return None;
         }
         if load.settling {
+            // One wait ends before this. Waits that follow each other must
+            // not let the delta grow without end.
+            let long = self
+                .settling_since
+                .is_some_and(|since| now >= since + URGENT_PATIENCE);
+            if load.severe && long && !self.rescan.blocked {
+                return self.compact.take().map(Due::Rescan);
+            }
             return None;
         }
         let overdue = self.overdue(now, load);
@@ -1007,17 +1025,66 @@ struct Walk {
     covered: Vec<(u64, u16)>,
 }
 
-/// Changes of a batch not applied yet, by volume and record, and whether
-/// the journal reported the record as created.
-type Waiting = HashMap<(usize, u64), bool>;
+/// A change of a batch and what its record is now.
+type Pending = (Change, Option<RecordState>);
+
+fn is_folder(state: &Option<RecordState>) -> bool {
+    state.as_ref().is_some_and(|s| s.info.is_dir)
+}
+
+/// The changes of a batch that are not applied yet.
+struct Batch {
+    /// To look at next.
+    queue: VecDeque<Pending>,
+    /// The folders among all of them (nothing waits for a file), by volume
+    /// and record, and whether the journal reported the record as created.
+    waiting: HashMap<(usize, u64), bool>,
+    /// Those that wait for the change of a parent folder, by that folder.
+    blocked: HashMap<(usize, u64), Vec<Pending>>,
+}
+
+impl Batch {
+    fn new(changes: Vec<Pending>) -> Self {
+        let mut batch = Self {
+            queue: VecDeque::new(),
+            waiting: HashMap::new(),
+            blocked: HashMap::new(),
+        };
+        batch.await_folders(&changes);
+        batch.queue = changes.into();
+        batch
+    }
+
+    fn await_folders(&mut self, changes: &[Pending]) {
+        for (change, state) in changes {
+            if is_folder(state) {
+                self.waiting
+                    .insert((change.volume, change.record), change.created);
+            }
+        }
+    }
+
+    /// The change of this folder waits no longer: what waited for it is
+    /// looked at again.
+    fn release(&mut self, volume: usize, record: u64) {
+        self.waiting.remove(&(volume, record));
+        if !self.blocked.is_empty()
+            && let Some(free) = self.blocked.remove(&(volume, record))
+        {
+            self.queue.extend(free);
+        }
+    }
+}
 
 /// When a change of a batch is applied (see [`Live::turn`]).
 enum Turn {
     /// It has a place: its parent has a folder entry.
     Now,
-    /// Its parent has no folder entry yet, or is still below the change's own
-    /// old place, and another change of the batch may alter that.
-    Wait,
+    /// After the change of this record: a parent that has no folder entry
+    /// yet, or a new one.
+    After((usize, u64)),
+    /// Not yet: its parent is still below the change's own old place.
+    Nested,
     /// It has no place in the index (deleted, excluded, below a folder that
     /// is not in the index), or a file has the record of what was a folder:
     /// the old entry goes, with all below it.
@@ -1932,89 +1999,131 @@ impl Live {
         // is no longer "created": what a new folder holds may have been
         // reported meanwhile, so only a read of the folder finds all of it.
         let earlier = std::mem::take(&mut self.unsettled);
-        let mut batch: Vec<Change> = changes.to_vec();
+        let mut all: Vec<Change> = changes.to_vec();
         if !earlier.is_empty() {
+            for c in &mut all {
+                c.created &= !earlier.contains_key(&(c.volume, c.record));
+            }
             let named: HashSet<(usize, u64)> =
                 changes.iter().map(|c| (c.volume, c.record)).collect();
             let again = earlier.keys().filter(|key| !named.contains(key));
-            batch.extend(again.map(|&(volume, record)| Change {
+            all.extend(again.map(|&(volume, record)| Change {
                 volume,
                 record,
                 created: false,
             }));
-            batch[changes.len()..].sort_by_key(|c| (c.volume, c.record));
+            all[changes.len()..].sort_by_key(|c| (c.volume, c.record));
         }
-        let mut pending: Vec<(Change, Option<RecordState>)> = batch
-            .iter()
-            .map(|c| (*c, source.fetch(c.volume, c.record)))
-            .collect();
+        let read_now = |c: &Change| (*c, source.fetch(c.volume, c.record));
+        let mut batch = Batch::new(all.iter().map(read_now).collect());
         // Records read in this batch (made when first needed).
         let mut read: Option<HashMap<(usize, u64), Read>> = None;
-        // Rounds, because the records come in no useful order: what has a
-        // place is placed, and what must wait for that comes in the next
-        // round (see `turn`). What has no place any more goes when nothing
-        // else can be placed: a folder may have left it in this batch, and
-        // must not be dropped with it.
-        while !pending.is_empty() {
-            let waiting: Waiting = pending
-                .iter()
-                .map(|(c, _)| ((c.volume, c.record), c.created))
-                .collect();
-            let mut placed = false;
-            let (mut deferred, mut gone) = (Vec::new(), Vec::new());
-            for (change, state) in std::mem::take(&mut pending) {
-                match self.turn(change, state.as_ref(), &waiting) {
-                    Turn::Wait => deferred.push((change, state)),
+        // The records come in no useful order: each change is applied when it
+        // has a place, and whatever waited for it comes next (see `turn`).
+        // What has no place any more goes when nothing else can be placed: a
+        // folder may have left it in this batch, and must not be dropped with
+        // it.
+        let mut nested: Vec<Pending> = Vec::new();
+        let mut gone: Vec<Pending> = Vec::new();
+        let mut held: Vec<Pending> = Vec::new();
+        let mut placed = false;
+        loop {
+            while let Some((change, state)) = batch.queue.pop_front() {
+                match self.turn(change, state.as_ref(), &batch.waiting) {
+                    Turn::After(parent) => {
+                        batch
+                            .blocked
+                            .entry(parent)
+                            .or_default()
+                            .push((change, state));
+                    }
+                    Turn::Nested => nested.push((change, state)),
                     Turn::Last => gone.push((change, state)),
                     Turn::Now => {
                         placed = true;
-                        if let Err(reason) = self.apply_one(change, state, &mut applied) {
-                            applied.ask(Reason::disk(reason));
-                        }
+                        self.place(change, state, &mut batch, &mut applied);
                     }
                 }
             }
-            pending = deferred;
-            if placed {
-                pending.extend(gone);
+            if placed && !(nested.is_empty() && held.is_empty()) {
+                // A folder between the two may be out of the way now.
+                placed = false;
+                batch.queue.extend(nested.drain(..).chain(held.drain(..)));
             } else if !gone.is_empty() {
-                for (change, state) in gone {
-                    if let Err(reason) = self.apply_one(change, state, &mut applied) {
-                        applied.ask(Reason::disk(reason));
+                // Asked again: what was placed since may give it a place, or
+                // be in its way.
+                let (last, other): (Vec<_>, Vec<_>) = gone.drain(..).partition(|(c, state)| {
+                    state.is_none()
+                        || matches!(self.turn(*c, state.as_ref(), &batch.waiting), Turn::Last)
+                });
+                if other.is_empty() {
+                    placed = true;
+                    for (change, state) in last {
+                        self.place(change, state, &mut batch, &mut applied);
                     }
+                } else {
+                    gone = last;
+                    batch.queue.extend(other);
                 }
-            } else {
+            } else if !nested.is_empty() {
                 // Nothing in the batch helps: read the folders in between.
                 // Each record is read once, so this ends.
                 let read = read.get_or_insert_with(|| {
-                    let named = batch.iter().map(|c| (c.volume, c.record));
+                    let named = all.iter().map(|c| (c.volume, c.record));
                     named.map(|key| (key, Read::Usable)).collect()
                 });
-                let moved = self.moved_between(&pending, read, source);
+                let moved = self.moved_between(&nested, &batch.waiting, read, source);
                 if moved.is_empty() {
-                    break;
+                    // They keep their old place for now. What is below them
+                    // goes on, and moves with them later. If that place goes
+                    // meanwhile, they are read like a folder that moves in.
+                    for (mut change, state) in nested.drain(..) {
+                        batch.release(change.volume, change.record);
+                        change.created = false;
+                        held.push((change, state));
+                    }
+                } else {
+                    batch.await_folders(&moved);
+                    batch.queue.extend(moved);
                 }
-                pending.extend(moved);
+            } else {
+                break;
             }
         }
+        // Folders that wait for each other in a circle: no disk has that, but
+        // they were read at different moments. They are read again too.
+        held.extend(batch.blocked.into_values().flatten());
         let now = Instant::now();
-        for (change, state) in pending {
-            if !self.nested_parents(change, state.as_ref()).is_empty() {
-                let key = (change.volume, change.record);
-                let since = earlier.get(&key).copied().unwrap_or(now);
-                let expired = now.duration_since(since) >= self.settle_patience;
-                if expired || self.unsettled.len() >= MAX_UNSETTLED {
-                    applied.ask(Reason::disk(REASON_NESTING));
-                } else {
-                    self.unsettled.insert(key, since);
-                }
-            } else if let Err(reason) = self.apply_one(change, state, &mut applied) {
-                applied.ask(Reason::disk(reason));
+        for (change, _) in held {
+            let key = (change.volume, change.record);
+            let since = earlier.get(&key).copied().unwrap_or(now);
+            let expired = now.duration_since(since) >= self.settle_patience;
+            if expired || self.unsettled.len() >= MAX_UNSETTLED {
+                applied.ask(Reason::disk(REASON_NESTING));
+            } else {
+                self.unsettled.insert(key, since);
             }
         }
         self.settle_at = self.settling().then(|| now + SETTLE_RETRY);
         self.check_limits(&mut applied);
         applied
+    }
+
+    /// Apply a change of a batch whose turn it is.
+    fn place(
+        &mut self,
+        change: Change,
+        state: Option<RecordState>,
+        batch: &mut Batch,
+        applied: &mut Applied,
+    ) {
+        let folder = is_folder(&state);
+        if let Err(reason) = self.apply_one(change, state, applied) {
+            applied.ask(Reason::disk(reason));
+        }
+        if folder {
+            batch.release(change.volume, change.record);
+        }
     }
 
     /// Whether a record has a folder entry.
@@ -2024,7 +2133,12 @@ impl Live {
     }
 
     /// When a change of a batch is applied, given the ones still `waiting`.
-    fn turn(&self, change: Change, state: Option<&RecordState>, waiting: &Waiting) -> Turn {
+    fn turn(
+        &self,
+        change: Change,
+        state: Option<&RecordState>,
+        waiting: &HashMap<(usize, u64), bool>,
+    ) -> Turn {
         let Change { volume, record, .. } = change;
         let v = &self.volumes[volume];
         if v.roots.contains(&record) {
@@ -2039,12 +2153,12 @@ impl Live {
             match waiting.get(&(volume, parent)) {
                 // Not a folder here yet, or a new one: an entry it has is
                 // then of another folder that had its record.
-                Some(&created) if created || !folder => return Turn::Wait,
+                Some(&created) if created || !folder => return Turn::After((volume, parent)),
                 _ => has_parent |= folder,
             }
         }
         if !self.nested_parents(change, Some(state)).is_empty() {
-            return Turn::Wait;
+            return Turn::Nested;
         }
         if has_parent && (state.info.is_descended_dir() || !self.has_folder(volume, record)) {
             Turn::Now
@@ -2085,7 +2199,7 @@ impl Live {
             .collect()
     }
 
-    /// The current state of the folders that keep `pending` changes nested:
+    /// The current state of the folders that keep the `nested` changes back:
     /// every folder from the new parent up to the change's old place that
     /// was not read in this batch yet. The file system holds no loop, so one
     /// of them has moved or is gone and its journal record is on its way.
@@ -2095,14 +2209,13 @@ impl Live {
     /// drop it with all it holds, and so would removing a folder above it.
     fn moved_between(
         &self,
-        pending: &[(Change, Option<RecordState>)],
+        nested: &[Pending],
+        waiting: &HashMap<(usize, u64), bool>,
         read: &mut HashMap<(usize, u64), Read>,
         source: &impl RecordSource,
-    ) -> Vec<(Change, Option<RecordState>)> {
-        let waiting: HashSet<(usize, u64)> =
-            pending.iter().map(|(c, _)| (c.volume, c.record)).collect();
+    ) -> Vec<Pending> {
         let mut moved = Vec::new();
-        for (change, state) in pending {
+        for (change, state) in nested {
             let own = self.locations(change.volume, change.record);
             for parent in self.nested_parents(*change, state.as_ref()) {
                 let mut at = Some(parent);
@@ -2125,7 +2238,8 @@ impl Live {
                         // Deleted, unless the read only failed.
                         None => source.certainly_free(volume, record),
                         Some(s) => s.names.iter().any(|&(parent, _)| {
-                            waiting.contains(&(volume, parent)) || self.has_folder(volume, parent)
+                            waiting.contains_key(&(volume, parent))
+                                || self.has_folder(volume, parent)
                         }),
                     };
                     if !usable {
@@ -6789,25 +6903,142 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_change_delays_a_merge_and_never_makes_it_a_scan() {
+    fn a_waiting_change_delays_a_merge_and_does_not_make_it_a_scan() {
         let t0 = Instant::now();
         let s = Duration::from_secs;
-        let mut m = Maintenance::after_scan(t0, s(1));
-        m.request(Reason::compact("60 live changes"));
-        // Far past the hard limit, and for longer than its patience.
+        let start = || {
+            let mut m = Maintenance::after_scan(t0, s(1));
+            m.request(Reason::compact("60 live changes"));
+            m
+        };
+        let settling = |load| Load {
+            settling: true,
+            ..load
+        };
+        let compact = Some(Due::Compact("60 live changes".into()));
+        assert!(SETTLE_PATIENCE < URGENT_PATIENCE);
+
+        // Far past the hard limit, for as long as one wait can last.
         let severe = Load::of(1000, 10, false, false);
         assert!(severe.severe);
-        let settling = Load {
-            settling: true,
-            ..severe
+        let mut m = start();
+        assert_eq!(m.due(t0 + s(61), settling(severe)), None);
+        let end = t0 + s(61) + SETTLE_PATIENCE;
+        assert_eq!(m.due(end, settling(severe)), None);
+        assert_eq!(m.wake_at(end, settling(severe)), None, "wakes by itself");
+        assert_eq!(m.due(end + s(1), severe), compact);
+
+        // Waits that follow each other: only twice the hard limit is a cap.
+        let urgent = Load::of(15, 10, false, false);
+        assert!(urgent.urgent && !urgent.severe);
+        let mut m = start();
+        assert_eq!(m.due(t0 + s(61), settling(urgent)), None);
+        assert_eq!(m.due(t0 + s(3600), settling(urgent)), None);
+        let scan = Some(Due::Rescan("60 live changes".into()));
+        assert_eq!(m.due(t0 + s(3601), settling(severe)), scan);
+
+        // The wait does not use up the patience for the folder read that a
+        // change starts once it is placed.
+        let mut m = start();
+        assert_eq!(m.due(t0 + s(61), settling(urgent)), None);
+        assert_eq!(m.due(t0 + s(90), settling(urgent)), None);
+        let reading = Load {
+            walks: true,
+            ..urgent
         };
-        assert_eq!(m.due(t0 + s(61), settling), None);
-        assert_eq!(m.due(t0 + s(3600), settling), None);
-        assert_eq!(m.wake_at(t0 + s(3600), settling), None, "wakes by itself");
-        assert_eq!(
-            m.due(t0 + s(3601), severe),
-            Some(Due::Compact("60 live changes".into()))
-        );
+        assert_eq!(m.due(t0 + s(102), reading), None);
+        assert_eq!(m.due(t0 + s(103), urgent), compact);
+    }
+
+    /// `mkdir X2; mkdir X2\P2`, reported. Then `mkdir X2\D; mv Q X2\D\Q; rm
+    /// a.txt; touch X2\D\e.txt`, with e.txt on a.txt's record, and X2 is
+    /// closed, which reports it as created again. The disk is ahead: `mkdir
+    /// New; mv X2\P2 New\P3; mv X2 New\P3\X2`. X2 waits, and what is below
+    /// it must not be lost.
+    #[test]
+    fn what_is_in_a_new_folder_below_a_waiting_one_is_kept() {
+        let mut f = Fake::default();
+        f.set(5, DIR_INFO, &[(5, ".")]);
+        f.set(21, file_info(1), &[(5, "a.txt")]);
+        f.set(22, DIR_INFO, &[(5, "Q")]);
+        f.set(24, file_info(1), &[(22, "q.txt")]);
+        let (base, map) = scan(&f, &[]);
+        let mut live = Live::new(base.clone(), &[map]);
+        f.set(23, DIR_INFO, &[(5, "X2")]);
+        f.set(25, DIR_INFO, &[(23, "P2")]);
+        live.apply(&[change(23, true), change(25, true)], &Ahead(&f));
+        f.set(26, DIR_INFO, &[(23, "D")]);
+        f.set(22, DIR_INFO, &[(26, "Q")]);
+        f.set(21, file_info(7), &[(26, "e.txt")]);
+        f.set(27, DIR_INFO, &[(5, "New")]);
+        f.set(25, DIR_INFO, &[(27, "P3")]);
+        f.set(23, DIR_INFO, &[(25, "X2")]);
+        let batch = [
+            change(21, true),
+            change(22, false),
+            change(23, true),
+            change(26, true),
+        ];
+        let r = live.apply(&batch, &Ahead(&f));
+        assert!(live.settling(), "X2 waits");
+        read_folders(&mut live, r, &f);
+        let below = ["X2\\D\\e.txt", "X2\\D\\Q\\q.txt"];
+        let now = shown(&live, &base);
+        for path in below {
+            assert!(now.iter().any(|p| p.contains(path)), "{path}: {now:?}");
+        }
+        let rest = [change(23, false), change(25, false), change(27, true)];
+        let r = live.apply(&rest, &Ahead(&f));
+        assert!(!live.settling());
+        read_folders(&mut live, r, &f);
+        assert_eq!(shown(&live, &base), oracle(&f));
+    }
+
+    /// `mkdir A; mkdir B; mv A B\A`, A read before `mv B\A A; mv B A\B` and
+    /// B after it: each seems to be inside the other.
+    #[test]
+    fn folders_read_at_different_moments_are_read_again() {
+        let mut f = Fake::default();
+        f.set(5, DIR_INFO, &[(5, ".")]);
+        let (base, map) = scan(&f, &[]);
+        let mut live = Live::new(base.clone(), &[map]);
+        f.set(30, file_info(1), &[(41, "a.txt")]);
+        f.set(41, DIR_INFO, &[(42, "A")]);
+        f.set(42, DIR_INFO, &[(41, "B")]);
+        let batch = [change(30, true), change(41, true), change(42, true)];
+        let r = live.apply(&batch, &Ahead(&f));
+        assert_no_scan(&r);
+        assert!(live.settling(), "nothing may be saved without them");
+        f.set(41, DIR_INFO, &[(5, "A")]);
+        let r = live.apply(&[], &Ahead(&f));
+        assert!(!live.settling());
+        read_folders(&mut live, r, &f);
+        assert_eq!(shown(&live, &base), oracle(&f));
+    }
+
+    /// Children first, a long chain and many files at its end: every change
+    /// is looked at a few times, not once per folder level.
+    #[test]
+    fn a_deep_new_tree_is_placed_without_rounds() {
+        const DEPTH: u64 = 2_000;
+        const FILES: u64 = 2_000;
+        let mut f = Fake::default();
+        f.set(5, DIR_INFO, &[(5, ".")]);
+        let (base, map) = scan(&f, &[]);
+        let mut live = Live::new(base.clone(), &[map]);
+        // The deepest folder has the lowest record.
+        let top = 100 + DEPTH;
+        f.set(top, DIR_INFO, &[(5, "d")]);
+        for r in 100..top {
+            f.set(r, DIR_INFO, &[(r + 1, "d")]);
+        }
+        for r in 1..=FILES {
+            f.set(top + r, file_info(r), &[(100, &format!("f{r}"))]);
+        }
+        let batch: Vec<Change> = (100..=top + FILES).map(|r| change(r, true)).collect();
+        let r = live.apply(&batch, &Ahead(&f));
+        assert_eq!((r.walks.len(), r.rescan.is_none()), (0, true), "{r:?}");
+        assert_eq!(r.changed, batch.len());
     }
 
     /// [`drive`] for a live layer that adopts: compactions may be asked
