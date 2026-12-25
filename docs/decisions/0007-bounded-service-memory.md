@@ -79,6 +79,10 @@ slower. The owner chose to do both: map the index and compress it.
      USN.
    - It reads the drives again only when the journal was reset, wrapped or
      replaced, or the volume changed.
+   - **Amended (FR-56):** the saved USN no longer moves by writing the index
+     again. Beside it the service saves the numbers of the records changed
+     since the index was built (`live-changes.bin`), and a start reads those
+     records again. Only the size of the live layer asks for a merge.
 6. **The live layer's tables go into the file too.**
    - The record of each entry (`base_record`) and each volume's record → entry
      table (`record_base`) are written with the index and mapped.
