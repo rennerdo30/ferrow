@@ -142,7 +142,7 @@ mod matcher;
 mod narrow;
 #[cfg(feature = "test-hooks")]
 pub use matcher::take_compact_plan_for_test;
-use matcher::{EntryMatcher, Matcher, Scratch};
+use matcher::{ArenaAnchor, EntryMatcher, Matcher, Scratch};
 pub use matcher::{MAX_REGEX_INPUT_UNITS, highlight_ranges};
 pub use narrow::{TaggedHit, filter_hits, filter_tagged_hits, is_refinement};
 
@@ -352,14 +352,42 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
     // When the sample kept the plain walk but guessed wrong (hits that sit
     // late in the walk, such as CJK names, which sort last), the walk would
     // visit most of the index in random order. So the walk first covers
-    // only the front eighth of the index; a page that is still not full
-    // then switches to the id-order bits for the rest. Queries that fill
-    // their page early never reach the switch and pay nothing.
+    // only the front of the index (see `switch_fraction`); a page that is
+    // still not full then switches to the id-order bits for the rest.
+    // Queries that fill their page early never reach the switch and pay
+    // nothing.
     let switch_chunk = (pre.is_none()
         && matcher.has_prefilter()
         && options.limit.is_some_and(|limit| limit > 0)
         && sorted.len() >= PREFILTER_MIN_ENTRIES)
-        .then(|| (index.len() / SWITCH_FRACTION).div_ceil(BLOCK_SIZE));
+        .then(|| (index.len() / switch_fraction(matcher)).div_ceil(BLOCK_SIZE));
+    // The whole result, when the bits hold exactly the matches and few of
+    // them: sorted here, without walking the order for them.
+    let sort_few = |bits: &[u64]| -> Option<Vec<u32>> {
+        if has_block_hook
+            || options.limit.is_none()
+            || matcher.arena_anchor().is_none()
+            || sorted.len() != index.len()
+            || options.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let count: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+        if count > FEW_HITS.min(index.len() / FEW_HITS_SHARE) {
+            return None;
+        }
+        let mut hits = set_bits(bits);
+        let sort = if metadata_order.is_some() {
+            options.sort
+        } else {
+            SortKey::Name
+        };
+        let descending = options.descending && (metadata_order.is_some() || reverse);
+        sort_hits_in_place(index, &mut hits, sort, descending, options.limit);
+        Some(hits)
+    };
+    // The bits are the prefilter's, not only the visibility set.
+    let exact = pre.is_some();
     let mut bits = combine(pre);
     let width = rayon::current_num_threads();
     // Only a window of `width` chunks can be admitted ahead of the
@@ -475,7 +503,9 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
         });
     };
     let total_chunks = sorted.len().div_ceil(BLOCK_SIZE);
+    let mut few = bits.as_deref().filter(|_| exact).and_then(sort_few);
     match switch_chunk {
+        _ if few.is_some() => {}
         Some(boundary) if boundary < total_chunks => {
             scan(boundary, bits.as_deref());
             let unfilled = {
@@ -484,7 +514,10 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
             };
             if unfilled && !options.cancel.is_cancelled() {
                 bits = combine(Some(build_prefilter_bits(index, matcher, &options.cancel)));
-                scan(total_chunks, bits.as_deref());
+                few = bits.as_deref().and_then(sort_few);
+                if few.is_none() {
+                    scan(total_chunks, bits.as_deref());
+                }
             }
         }
         _ => scan(total_chunks, bits.as_deref()),
@@ -494,18 +527,26 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
     }
     let collect_started = TIMED.then(std::time::Instant::now);
     let state = ordered.into_inner().expect("query progress poisoned");
+    let sorted_few = few.is_some();
     // Cancellation returns an exact sorted prefix, dropping partial chunks.
-    let mut hits: Vec<u32> = state
-        .chunks
-        .into_iter()
-        .take(state.prefix)
-        .flatten()
-        .flatten()
-        .collect();
+    let mut hits: Vec<u32> = few.unwrap_or_else(|| {
+        state
+            .chunks
+            .into_iter()
+            .take(state.prefix)
+            .flatten()
+            .flatten()
+            .collect()
+    });
     if let Some(limit) = options.limit {
         hits.truncate(limit);
     }
-    let visited = visited.into_inner();
+    let visited = if sorted_few {
+        // Every entry was looked at, but not along the order.
+        index.len().saturating_sub(1)
+    } else {
+        visited.into_inner()
+    };
     if let Some(t) = collect_started {
         timings.collect = t.elapsed();
     }
@@ -526,9 +567,28 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
     (result, timings)
 }
 
-/// A first page still empty after this fraction of the walk switches to
-/// the id-order prefilter bits for the rest.
+/// A first page still not full after this fraction of the walk switches to
+/// the id-order prefilter bits for the rest…
 const SWITCH_FRACTION: usize = 8;
+/// …and after this one when a pass over the name arena makes the bits: that
+/// pass costs about as much as walking this fraction of the index (names in
+/// name order are random memory accesses).
+const ARENA_SWITCH_FRACTION: usize = 64;
+/// With at most this many hits (and at most 1 in [`FEW_HITS_SHARE`] entries),
+/// sorting them is cheaper than looking for them along the whole order.
+const FEW_HITS: usize = 32_768;
+const FEW_HITS_SHARE: usize = 128;
+/// A pass over the name arena is this many times cheaper per entry than
+/// testing the entries of the blocks a trigram plan leaves.
+const ARENA_ADVANTAGE: usize = 8;
+
+fn switch_fraction<M: EntryMatcher>(matcher: &M) -> usize {
+    if matcher.arena_anchor().is_some() {
+        ARENA_SWITCH_FRACTION
+    } else {
+        SWITCH_FRACTION
+    }
+}
 /// Indexes smaller than this always use the plain ordered scan.
 const PREFILTER_MIN_ENTRIES: usize = 1 << 16;
 /// Selectivity sample: this many runs of `PREFILTER_SAMPLE_RUN` consecutive
@@ -600,7 +660,11 @@ fn prefilter_bits<M: EntryMatcher>(
         // Every candidate is visited; skip only when most pass anyway.
         None => passed * 2 < sampled,
         // Expected visits to fill the page: limit / hit rate.
-        Some(limit) => hits == 0 || (limit.saturating_mul(sampled) / hits).min(candidates) > n / 8,
+        Some(limit) => {
+            hits == 0
+                || (limit.saturating_mul(sampled) / hits).min(candidates)
+                    > n / switch_fraction(matcher)
+        }
     };
     if !build {
         return None;
@@ -608,8 +672,85 @@ fn prefilter_bits<M: EntryMatcher>(
     Some(build_prefilter_bits(index, matcher, cancel))
 }
 
+/// Call `hit` for every match among the entries of one [`BLOCK_SIZE`] chunk,
+/// in id order. `memmem` runs over the chunk's part of the name arena in one
+/// piece, at full SIMD bandwidth, instead of starting again for every name:
+/// several times cheaper than testing each entry.
+#[inline]
+fn scan_arena_chunk<M: EntryMatcher>(
+    index: &Index,
+    matcher: &M,
+    (finder, case_sensitive, skip_idx): ArenaAnchor<'_>,
+    chunk: usize,
+    scratch: &mut Scratch,
+    cancel: &CancelToken,
+    mut hit: impl FnMut(usize),
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let n = index.len();
+    let name_off = index.name_offsets();
+    let name_len = index.name_lengths();
+    let arena = if case_sensitive {
+        index.raw_arena()
+    } else {
+        index.folded_arena()
+    };
+    let needle_len = finder.needle().len();
+    let start = chunk * BLOCK_SIZE;
+    let end = (start + BLOCK_SIZE).min(n);
+    let byte_start = name_off[start] as usize;
+    let byte_end = if end == n {
+        arena.len()
+    } else {
+        name_off[end] as usize
+    };
+    let slice = &arena[byte_start..byte_end];
+    let mut id = start;
+    let mut pos = 0usize;
+    let mut steps = 0usize;
+    while pos < slice.len() {
+        if steps.is_multiple_of(CANCEL_INTERVAL) && cancel.is_cancelled() {
+            break;
+        }
+        steps += 1;
+        let Some(found) = finder.find(&slice[pos..]) else {
+            break;
+        };
+        let rel = pos + found;
+        while id + 1 < end && (name_off[id + 1] as usize - byte_start) <= rel {
+            id += 1;
+        }
+        let entry_start = name_off[id] as usize - byte_start;
+        let entry_end = entry_start + name_len[id] as usize;
+        // Both an interior hit (already matched `id`) and a cross-boundary
+        // match (no valid hit can start later inside `id`) advance directly
+        // to the first byte of `id + 1`.
+        pos = entry_end;
+        if rel + needle_len <= entry_end
+            && matcher.matches_after_anchor(index, id as u32, skip_idx, scratch, cancel)
+        {
+            hit(id);
+        }
+    }
+}
+
+/// The ids whose bit is set, in id order.
+fn set_bits(bits: &[u64]) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(bits.iter().map(|w| w.count_ones() as usize).sum());
+    for (at, &word) in bits.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            ids.push(at as u32 * 64 + word.trailing_zeros());
+            word &= word - 1;
+        }
+    }
+    ids
+}
+
 /// One parallel id-order pass marking the entries that pass the matcher's
-/// cheap conjuncts.
+/// cheap conjuncts (with an arena anchor: exactly the matches).
 fn build_prefilter_bits<M: EntryMatcher>(
     index: &Index,
     matcher: &M,
@@ -617,6 +758,17 @@ fn build_prefilter_bits<M: EntryMatcher>(
 ) -> Vec<u64> {
     let n = index.len();
     let mut bits = vec![0u64; n.div_ceil(64)];
+    if let Some(anchor) = matcher.arena_anchor() {
+        bits.par_chunks_mut(BLOCK_SIZE / 64)
+            .enumerate()
+            .for_each_init(Scratch::default, |scratch, (chunk, words)| {
+                let start = chunk * BLOCK_SIZE;
+                scan_arena_chunk(index, matcher, anchor, chunk, scratch, cancel, |id| {
+                    words[(id - start) / 64] |= 1 << (id % 64);
+                });
+            });
+        return bits;
+    }
     bits.par_chunks_mut(BLOCK_SIZE / 64)
         .enumerate()
         .for_each_init(Scratch::default, |scratch, (chunk, words)| {
@@ -912,7 +1064,12 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
     {
         let mask = plan.eval(tri);
         let surviving: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
-        (surviving * 5 <= tri.num_blocks() * 4).then_some(mask)
+        let sparse = if matcher.arena_anchor().is_some() {
+            surviving * ARENA_ADVANTAGE <= tri.num_blocks()
+        } else {
+            surviving * 5 <= tri.num_blocks() * 4
+        };
+        sparse.then_some(mask)
     } else {
         None
     };
@@ -980,66 +1137,15 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                 local
             })
             .sum()
-    } else if let Some((anchor_finder, case_sensitive, skip_idx)) = matcher.arena_anchor() {
-        // Contiguous arena SIMD scan: runs memmem across entire 4096-entry
-        // chunks at full AVX2/NEON bandwidth instead of restarting per name.
-        let n = index.len();
-        let name_off = index.name_offsets();
-        let name_len = index.name_lengths();
-        let arena = if case_sensitive {
-            index.raw_arena()
-        } else {
-            index.folded_arena()
-        };
-        let needle_len = anchor_finder.needle().len();
-        (0..n.div_ceil(BLOCK_SIZE))
+    } else if let Some(anchor) = matcher.arena_anchor() {
+        (0..index.len().div_ceil(BLOCK_SIZE))
             .into_par_iter()
             .map_init(Scratch::default, |scratch, chunk| {
-                if cancel.is_cancelled() {
-                    return 0usize;
-                }
-                let start = chunk * BLOCK_SIZE;
-                let end = (start + BLOCK_SIZE).min(n);
-                let byte_start = name_off[start] as usize;
-                let byte_end = if end == n {
-                    arena.len()
-                } else {
-                    name_off[end] as usize
-                };
-                let slice = &arena[byte_start..byte_end];
                 let mut local = 0usize;
-                let mut id = start;
-                let mut pos = 0usize;
-                let mut steps = 0usize;
-                while pos < slice.len() {
-                    if steps.is_multiple_of(CANCEL_INTERVAL) && cancel.is_cancelled() {
-                        break;
-                    }
-                    steps += 1;
-                    let Some(found) = anchor_finder.find(&slice[pos..]) else {
-                        break;
-                    };
-                    let rel = pos + found;
-                    while id + 1 < end && (name_off[id + 1] as usize - byte_start) <= rel {
-                        id += 1;
-                    }
-                    let entry_start = name_off[id] as usize - byte_start;
-                    let entry_end = entry_start + name_len[id] as usize;
-                    // Both an interior hit (already matched `id`) and a
-                    // cross-boundary match (no valid hit can start later inside
-                    // `id`) advance directly to the first byte of `id + 1`.
-                    pos = entry_end;
-                    if rel + needle_len <= entry_end {
-                        let ok_allow =
-                            allowed.is_none_or(|bits| (bits[id / 64] >> (id % 64)) & 1 != 0);
-                        if ok_allow
-                            && matcher
-                                .matches_after_anchor(index, id as u32, skip_idx, scratch, cancel)
-                        {
-                            local += 1;
-                        }
-                    }
-                }
+                scan_arena_chunk(index, matcher, anchor, chunk, scratch, cancel, |id| {
+                    local +=
+                        usize::from(allowed.is_none_or(|bits| bits[id / 64] >> (id % 64) & 1 != 0));
+                });
                 local
             })
             .sum()

@@ -626,6 +626,10 @@ fn metadata(filter: &MetadataFilter, index: &Index, id: u32) -> bool {
         MetadataFilter::Attributes(all) => index.attributes(id).is_some_and(|a| a & all == *all),
     }
 }
+/// What an arena scan looks for: the finder, whether it is case-sensitive,
+/// and which of the query's terms it is.
+pub(crate) type ArenaAnchor<'a> = (&'a memmem::Finder<'static>, bool, usize);
+
 pub(crate) trait EntryMatcher: Sync {
     const CANCELLABLE_TERM: bool;
     fn candidates<'a>(&self, index: &'a Index) -> &'a [u32] {
@@ -648,7 +652,7 @@ pub(crate) trait EntryMatcher: Sync {
     }
     /// Optional contiguous-arena SIMD scan anchor: `(finder, case_sensitive, skip_idx)`
     /// for queries where every hit must contain `finder` in its name.
-    fn arena_anchor(&self) -> Option<(&memmem::Finder<'static>, bool, usize)> {
+    fn arena_anchor(&self) -> Option<ArenaAnchor<'_>> {
         None
     }
     /// Test all conditions other than the `arena_anchor` term `skip_idx`.
@@ -691,7 +695,7 @@ impl EntryMatcher for PlainMatcher {
     fn trigram_plan(&self) -> Option<&TrigramPlan> {
         self.trigrams.as_ref()
     }
-    fn arena_anchor(&self) -> Option<(&memmem::Finder<'static>, bool, usize)> {
+    fn arena_anchor(&self) -> Option<ArenaAnchor<'_>> {
         let idx = self.anchor?;
         let (finder, _, case_sensitive) = &self.finders[idx];
         Some((finder, *case_sensitive, idx))
