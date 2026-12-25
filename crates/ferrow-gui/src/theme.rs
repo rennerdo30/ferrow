@@ -348,8 +348,8 @@ pub fn apply_style(ctx: &egui::Context, palette: &Palette) {
         // No animations at all: every animated frame is a repaint, which
         // costs CPU locally and bandwidth over remote desktop.
         style.animation_time = 0.0;
-        // A delayed hover highlight (scroll bars) wakes the app once more
-        // for every hover, to repaint what the first frame could show.
+        // egui can delay the hover highlight of scroll bars, which would wake
+        // the app again for every hover. Its default is no delay: keep that.
         style.hover_highlight.delay = 0.0;
         style.scroll_animation = egui::style::ScrollAnimation::none();
     });
