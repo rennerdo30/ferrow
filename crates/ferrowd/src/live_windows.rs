@@ -549,27 +549,31 @@ fn wait_to_retry(rx: &Receiver<Message>, gap: Duration, reason: &mut String) -> 
 const MAX_REPLAY_BYTES: i64 = 256 << 20;
 
 /// How far (bytes of change journal) the saved state may lag behind what is
-/// applied before its tables alone are saved again (nothing changed: the
-/// index file stays); otherwise a session leaves the saved position behind
-/// until a start must scan (MAX_REPLAY_BYTES, or the journal wrapping past
-/// it). A quarter of what a start replays, and never more than a quarter of
-/// the journal itself.
-const TABLES_LAG_BYTES: i64 = MAX_REPLAY_BYTES / 4;
-/// …and before a merge brings the saved index up to date when something
-/// changed. A merge writes the whole index file (gigabytes on a large PC),
-/// so it waits for three quarters of what a start replays, or half the
-/// journal.
-const MERGE_LAG_BYTES: i64 = MAX_REPLAY_BYTES / 4 * 3;
+/// applied before the changed records are saved again; otherwise a session
+/// leaves the saved position behind until a start must scan
+/// (MAX_REPLAY_BYTES, or the journal wrapping past it). A quarter of what a
+/// start replays, and never more than this share of the journal itself. The
+/// index file stays as it is: writing it again (gigabytes on a large PC) only
+/// to move the position cost a merge every 15 minutes on a busy PC, whose
+/// 32 MiB journal holds little more than that.
+const REFRESH_LAG_BYTES: i64 = MAX_REPLAY_BYTES / 4;
+const REFRESH_JOURNAL_SHARE: i64 = 4;
 /// …or how long the saved state may lag at all.
 const TABLES_REFRESH: Duration = Duration::from_secs(12 * 60 * 60);
+/// The least time between two saves of the changed records (a few hundred
+/// kilobytes, at most 4 MB: [`saved::MAX_SAVED_CHANGES`]).
+const REFRESH_GAP: Duration = Duration::from_secs(60);
 /// After an attempt to bring the saved state up to date (it may have
 /// failed: a full disk), the next waits at least this long, doubled after
 /// each attempt that did not save the tables, up to TABLES_REFRESH.
 const REFRESH_RETRY: Duration = Duration::from_secs(15 * 60);
 
 /// How long to wait before the next attempt after `failures` attempts in a
-/// row that did not save the tables (0: the last one did).
+/// row that did not save the state (0: the last one did).
 fn refresh_retry(failures: u32) -> Duration {
+    if failures == 0 {
+        return REFRESH_GAP;
+    }
     (REFRESH_RETRY * 2u32.pow(failures.saturating_sub(1).min(6))).min(TABLES_REFRESH)
 }
 
@@ -579,7 +583,7 @@ const MAX_MERGE_RETRY: Duration = Duration::from_secs(60 * 60);
 /// The smallest journal size the lag limits scale down to: a journal that
 /// reports less (just created) is treated as this large.
 const MIN_JOURNAL_SPAN: i64 = 4 << 20;
-/// Why such a merge runs.
+/// Why a merge runs when more records changed than are saved as such.
 const REASON_REFRESH: &str = "bring the saved index up to date";
 
 /// Whether a start may replay a volume's journal from `saved` (journal id,
@@ -619,24 +623,17 @@ fn saved_lags(applied: &[(u64, i64)], saved: &[(u64, i64)]) -> Vec<i64> {
         .collect()
 }
 
-/// Whether the saved state should be brought up to date now, by a merge
-/// (`merge`: something changed) or by saving its tables. Per volume, `lags`
-/// and `spans` (the journal's configured maximum size, 0 when unknown): due
-/// when a volume lags by its limit (see TABLES_LAG_BYTES and
-/// MERGE_LAG_BYTES; at most a quarter or half of a small journal, which
-/// would otherwise wrap past the saved position first), or by anything
-/// for TABLES_REFRESH.
-fn refresh_due(lags: &[i64], spans: &[i64], since_saved: Duration, merge: bool) -> bool {
-    let (limit, share) = if merge {
-        (MERGE_LAG_BYTES, 2)
-    } else {
-        (TABLES_LAG_BYTES, 4)
-    };
+/// Whether the saved state should be brought up to date now. Per volume,
+/// `lags` and `spans` (the journal's configured maximum size, 0 when
+/// unknown): due when a volume lags by its limit (REFRESH_LAG_BYTES, or a
+/// share of a small journal, which would otherwise wrap past the saved
+/// position first), or by anything for TABLES_REFRESH.
+fn refresh_due(lags: &[i64], spans: &[i64], since_saved: Duration) -> bool {
     lags.iter().zip(spans).any(|(&lag, &span)| {
         let limit = if span > 0 {
-            limit.min(span / share)
+            REFRESH_LAG_BYTES.min(span / REFRESH_JOURNAL_SHARE)
         } else {
-            limit
+            REFRESH_LAG_BYTES
         };
         lag > 0 && (lag >= limit || since_saved >= TABLES_REFRESH)
     })
@@ -658,12 +655,13 @@ fn is_volume_device(device: &str) -> bool {
 /// scan: the loaded index is the mapped `index.bin` the tables were saved
 /// for, with the same roots and options, and every volume's change journal
 /// still holds every change since (same journal, saved position inside it).
+/// Changed records saved after the tables move that position forward.
 /// Otherwise `None`, with the reason in the log.
 fn try_restore(
     store: &SnapshotStore,
     tables: &std::path::Path,
     fingerprint: u64,
-) -> Option<(Arc<ferrow_index::Index>, saved::Saved)> {
+) -> Option<Restored> {
     let base = store.get().index.clone();
     let checksum = base.file_checksum()?;
     let refuse = |why: String| {
@@ -676,7 +674,30 @@ fn try_restore(
             return None;
         }
     };
-    for v in &saved.volumes {
+    let changes = match saved::read_changes(
+        &saved::changes_beside(tables),
+        checksum,
+        fingerprint,
+        &saved.volumes,
+    ) {
+        Ok(changes) => changes,
+        // The tables stand alone: the journal is replayed from their own
+        // position, if it still reaches back that far.
+        Err(why) => {
+            if !matches!(why, saved::Refused::Missing) {
+                eventlog::info(format!("the saved changes are not used: {why}"));
+            }
+            Vec::new()
+        }
+    };
+    // Where each journal is replayed from.
+    let from: Vec<(u64, i64)> = saved
+        .volumes
+        .iter()
+        .enumerate()
+        .map(|(i, v)| changes.get(i).map_or(v.journal, |c| c.journal))
+        .collect();
+    for (v, &from) in saved.volumes.iter().zip(&from) {
         // Only a volume device is opened (the name comes from a file).
         if !is_volume_device(&v.device) {
             refuse("the saved live tables name an unexpected device".into());
@@ -694,12 +715,78 @@ fn try_restore(
             refuse(format!("{} has no change journal now", v.device));
             return None;
         };
-        if let Err(why) = replay_verdict(v.journal, (id, first, next)) {
+        if let Err(why) = replay_verdict(from, (id, first, next)) {
             refuse(format!("the change journal of {} {why}", v.device));
             return None;
         }
     }
-    Some((base, saved))
+    Some(Restored {
+        base,
+        saved,
+        changes,
+        from,
+    })
+}
+
+/// What a start goes on with instead of a scan.
+struct Restored {
+    base: Arc<ferrow_index::Index>,
+    saved: saved::Saved,
+    /// Records changed since `base` was built, per volume (empty: none
+    /// saved), to be read again.
+    changes: Vec<saved::VolumeChanges>,
+    /// The journal positions those are complete up to.
+    from: Vec<(u64, i64)>,
+}
+
+/// `facts` with the journals at `positions`.
+fn facts_at(facts: &[saved::VolumeFacts], positions: &[(u64, i64)]) -> Vec<saved::VolumeFacts> {
+    facts
+        .iter()
+        .zip(positions)
+        .map(|(f, &journal)| saved::VolumeFacts {
+            journal: Some(journal),
+            ..f.clone()
+        })
+        .collect()
+}
+
+/// Save which records changed since the index was built, complete up to the
+/// journal positions `applied`, beside the live tables at `tables`. False
+/// (with a warning) when that failed: the saved state stays as it was.
+fn save_changes(
+    tables: &std::path::Path,
+    base: &ferrow_index::Index,
+    fingerprint: u64,
+    mut changes: Vec<saved::VolumeChanges>,
+    applied: &[(u64, i64)],
+) -> bool {
+    let Some(checksum) = base.file_checksum() else {
+        return false;
+    };
+    for (c, &journal) in changes.iter_mut().zip(applied) {
+        c.journal = journal;
+    }
+    let path = saved::changes_beside(tables);
+    match background_io(|| saved::write_changes(&path, checksum, fingerprint, &changes)) {
+        Ok(()) => true,
+        Err(error) => {
+            eventlog::warn(format!("could not save the live changes ({error})"));
+            false
+        }
+    }
+}
+
+/// The index file was replaced: changes saved for the old one are no use (a
+/// start would refuse them, by the index checksum).
+fn forget_changes(tables: &std::path::Path) {
+    if let Err(error) = std::fs::remove_file(saved::changes_beside(tables))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eventlog::warn(format!(
+            "could not delete the saved live changes of the old index ({error})"
+        ));
+    }
 }
 
 /// Health's volume rows for an index restored from its saved tables: each
@@ -854,14 +941,22 @@ fn maintain(
         } else {
             None
         };
-        if let Some((base, saved)) = restored {
+        if let Some(Restored {
+            base,
+            saved,
+            changes,
+            from,
+        }) = restored
+        {
+            let base_at: Vec<(u64, i64)> = saved.volumes.iter().map(|v| v.journal).collect();
             let facts: Vec<saved::VolumeFacts> = saved
                 .volumes
                 .iter()
-                .map(|v| saved::VolumeFacts {
+                .zip(from)
+                .map(|(v, journal)| saved::VolumeFacts {
                     device: v.device.clone(),
                     serial: v.serial,
-                    journal: Some(v.journal),
+                    journal: Some(journal),
                     record_size: v.record_size,
                 })
                 .collect();
@@ -885,8 +980,9 @@ fn maintain(
             }
             let live = Live::restore(base.clone(), saved);
             let took = started.elapsed();
+            let changed: usize = changes.iter().map(saved::VolumeChanges::len).sum();
             let summary = format!(
-                "loaded the saved index ({} entries) and replays the change journal since it was saved; no scan ({:.1} s)",
+                "loaded the saved index ({} entries), reads {changed} changed records again and replays the change journal since they were saved; no scan ({:.1} s)",
                 base.len(),
                 took.as_secs_f64()
             );
@@ -898,6 +994,8 @@ fn maintain(
                 facts,
                 can_save_tables: true,
                 tables_current: true,
+                base_at,
+                changes,
                 summary,
                 took,
                 retry: None,
@@ -1093,19 +1191,24 @@ fn maintain(
             }
         };
         let mut tables_current = false;
-        if can_save_tables
-            && let Some(path) = tables.as_deref()
-            && let Some(saved) = save_tables(path, &live, fingerprint, &facts)
-        {
-            live.replace_tables(saved);
-            tables_current = true;
+        if let Some(path) = tables.as_deref() {
+            if base.file_checksum().is_some() {
+                forget_changes(path);
+            }
+            if can_save_tables && let Some(saved) = save_tables(path, &live, fingerprint, &facts) {
+                live.replace_tables(saved);
+                tables_current = true;
+            }
         }
+        let base_at = facts.iter().map(|f| f.journal.unwrap_or((0, 0))).collect();
         next = Some(Session {
             base,
             live,
             facts,
             can_save_tables,
             tables_current,
+            base_at,
+            changes: Vec::new(),
             summary,
             took,
             retry: None,
@@ -1225,6 +1328,11 @@ struct Session {
     can_save_tables: bool,
     /// Whether `live.bin` holds this session's tables now.
     tables_current: bool,
+    /// The journal positions `base` holds every change up to.
+    base_at: Vec<(u64, i64)>,
+    /// Records changed between `base_at` and the positions in `facts`, saved
+    /// before a restart: read again before the journal is followed.
+    changes: Vec<saved::VolumeChanges>,
     summary: String,
     took: Duration,
     /// A rescan that failed: how long it waits and why it is wanted. The
@@ -1238,7 +1346,7 @@ struct Session {
 /// that ended: the layer is the same, so are the journal positions in
 /// `facts`, and the index it serves is the one the store already holds.
 struct Resume {
-    /// The journal positions the saved tables are for.
+    /// The journal positions the saved state is complete up to.
     saved_at: Vec<(u64, i64)>,
     tables_saved: Instant,
     applied_total: usize,
@@ -1300,7 +1408,9 @@ fn run_session(
         mut live,
         facts,
         can_save_tables,
-        tables_current,
+        mut tables_current,
+        mut base_at,
+        changes: mut restored_changes,
         summary,
         took,
         retry,
@@ -1366,19 +1476,21 @@ fn run_session(
     // Where each journal's changes are applied up to: what saved tables
     // may claim.
     let mut applied: Vec<(u64, i64)> = facts.iter().map(|f| f.journal.unwrap_or((0, 0))).collect();
-    // What the saved tables claim (positions) and when they were saved;
-    // tables that could not be saved claim nothing (an impossible journal),
-    // so bringing them up to date is due at once.
+    // What the saved state claims (positions) and when it was saved; tables
+    // that could not be saved claim nothing (an impossible journal), so
+    // bringing it up to date is due at once.
     let (mut saved_at, mut tables_saved, resumed_total) = match resume {
         Some(r) => (r.saved_at, r.tables_saved, Some(r.applied_total)),
         None if tables_current => (applied.clone(), Instant::now(), None),
         None => (vec![(u64::MAX, 0); applied.len()], Instant::now(), None),
     };
     let mut scratch_in_heap_seen = ferrow_index::store::scratch_in_heap();
-    // Attempts in a row that did not save the tables, and when the next may
+    // Attempts in a row that did not save the state, and when the next may
     // run: tables that could not be saved at the start wait one retry gap.
     let mut refresh_failures: u32 = u32::from(saved_at.iter().any(|s| s.0 == u64::MAX));
     let mut next_refresh = Instant::now() + refresh_retry(refresh_failures);
+    // Merges in a row that could not write the index file.
+    let mut merge_failures: u32 = 0;
     let refresh_possible = can_save_tables && tables.is_some() && persist.is_some();
     // Each journal's size, which bounds how far the saved position may lag.
     // Each journal's configured maximum size (what it keeps before dropping
@@ -1453,42 +1565,45 @@ fn run_session(
                     "a temporary table (a sort order, or a table of the scan or of the live layer) could not be kept in a file beside the index (disk full or read-only?); it is in memory",
                 );
             }
-            // Keep the saved index and its journal positions from falling
-            // far behind. With changes, a merge brings both up to date;
-            // without any, only the tables are saved again (the index is
-            // unchanged).
+            // Keep the saved journal positions from falling far behind: save
+            // which records changed since the index file was built. The file
+            // itself is only written by a merge the layer's size asks for.
+            // (`changed_records` is `None` for the seconds in which a folder
+            // is read or a move waits; it is asked again after that.)
             let lags = saved_lags(&applied, &saved_at);
             let lagging = lags.iter().any(|&lag| lag > 0);
-            let changed = live.has_changes();
             if refresh_possible
                 && !rescan.rescan_waiting()
                 && Instant::now() >= next_refresh
-                && refresh_due(&lags, &spans, tables_saved.elapsed(), changed)
+                && refresh_due(&lags, &spans, tables_saved.elapsed())
+                && let Some(path) = tables
+                && let Some(changes) = live.changed_records()
             {
-                // One attempt per retry gap, whatever its outcome (a merge
-                // reports its own below).
-                next_refresh = Instant::now() + refresh_retry(refresh_failures + 1);
-                if changed {
+                let count: usize = changes.iter().map(saved::VolumeChanges::len).sum();
+                if count > saved::MAX_SAVED_CHANGES || base.file_checksum().is_none() {
+                    // Too many, or the index is not in its file (it could not
+                    // be written before): a merge writes it. One attempt per
+                    // retry gap, whatever its outcome (a merge reports its
+                    // own below).
+                    next_refresh = Instant::now() + refresh_retry(refresh_failures + 1);
                     rescan.request(Reason::compact(REASON_REFRESH));
-                } else if let Some(path) = tables {
-                    let facts: Vec<saved::VolumeFacts> = facts
-                        .iter()
-                        .zip(&applied)
-                        .map(|(f, &journal)| saved::VolumeFacts {
-                            journal: Some(journal),
-                            ..f.clone()
-                        })
-                        .collect();
-                    if let Some(saved) = save_tables(path, &live, fingerprint, &facts) {
+                } else {
+                    // The changes only mean something beside the tables.
+                    if !tables_current
+                        && let Some(saved) =
+                            save_tables(path, &live, fingerprint, &facts_at(&facts, &base_at))
+                    {
                         live.replace_tables(saved);
+                        tables_current = true;
+                    }
+                    if tables_current && save_changes(path, &base, fingerprint, changes, &applied) {
                         saved_at = applied.clone();
                         tables_saved = Instant::now();
                         refresh_failures = 0;
-                        next_refresh = Instant::now() + refresh_retry(0);
                     } else {
                         refresh_failures += 1;
-                        next_refresh = Instant::now() + refresh_retry(refresh_failures);
                     }
+                    next_refresh = Instant::now() + refresh_retry(refresh_failures);
                 }
             }
             let load = Load {
@@ -1601,14 +1716,7 @@ fn run_session(
                                 // unless the index is known to miss
                                 // changes (a rescan waits): then the next
                                 // start scans.
-                                let facts: Vec<saved::VolumeFacts> = facts
-                                    .iter()
-                                    .zip(&applied)
-                                    .map(|(f, &journal)| saved::VolumeFacts {
-                                        journal: Some(journal),
-                                        ..f.clone()
-                                    })
-                                    .collect();
+                                let facts = facts_at(&facts, &applied);
                                 if let Some(saved) = save_tables(path, &new, fingerprint, &facts) {
                                     new.replace_tables(saved);
                                     tables_written = true;
@@ -1628,8 +1736,17 @@ fn run_session(
                         },
                     );
                     if let Some(took) = took {
-                        // The merged index replaced the file: tables saved
-                        // for the old one no longer match it.
+                        // The merged index replaced the file: tables and
+                        // changes saved for the old one no longer match it.
+                        // (One that stayed in memory replaced nothing.)
+                        if let Some(path) = tables
+                            && live.base().file_checksum().is_some()
+                        {
+                            forget_changes(path);
+                        }
+                        merge_failures = 0;
+                        base_at = applied.clone();
+                        tables_current = tables_written;
                         if tables_written {
                             saved_at = applied.clone();
                             tables_saved = Instant::now();
@@ -1637,8 +1754,8 @@ fn run_session(
                             next_refresh = Instant::now() + refresh_retry(0);
                         } else {
                             // Not saved: retried after a gap that grows
-                            // with each miss (each retry may be a merge
-                            // that rewrites the index file).
+                            // with each miss (each retry writes the tables,
+                            // hundreds of megabytes on a large PC).
                             saved_at = vec![(u64::MAX, 0); applied.len()];
                             refresh_failures += 1;
                             next_refresh = Instant::now() + refresh_retry(refresh_failures);
@@ -1656,20 +1773,20 @@ fn run_session(
                         ));
                         log_memory("after compaction", Some(&live), &base, store);
                     } else {
-                        refresh_failures += 1;
+                        merge_failures += 1;
                         // Merges retry within the hour at most: the changes
                         // wait in memory meanwhile (a transient failure, a
                         // file held by a scanner, must not leave them there
-                        // for half a day).
-                        let gap = refresh_retry(refresh_failures).min(MAX_MERGE_RETRY);
-                        next_refresh = Instant::now() + gap;
+                        // for half a day). The changed records go on being
+                        // saved: that needs little room.
+                        let gap = refresh_retry(merge_failures).min(MAX_MERGE_RETRY);
                         rescan.failed(Instant::now(), gap, why.clone());
                         STATE.merge_blocked(Some(format!(
                             "the merge in memory failed ({why}); tried again in {} min",
                             gap.as_secs() / 60
                         )));
                         // Once per episode, not per attempt.
-                        if refresh_failures == 1 {
+                        if merge_failures == 1 {
                             eventlog::warn(format!(
                                 "the merge in memory ({why}) failed; the index stays as it is and the merge is tried again in {} min",
                                 gap.as_secs() / 60
@@ -1688,12 +1805,13 @@ fn run_session(
                 gate.wake_at(),
                 live.next_walk_deadline(),
                 live.next_settle(),
-                // Only a deadline ahead: once due, the refresh was asked for
-                // (a merge then wakes the maintainer itself).
+                // Only a deadline ahead: once due, it waits for what holds
+                // it back (a folder read, a rescan), which wakes the
+                // maintainer itself.
                 (refresh_possible && lagging)
                     .then(|| {
                         // A limit already met waits only for the retry gap.
-                        if refresh_due(&lags, &spans, Duration::ZERO, changed) {
+                        if refresh_due(&lags, &spans, Duration::ZERO) {
                             next_refresh
                         } else {
                             (tables_saved + TABLES_REFRESH).max(next_refresh)
@@ -1704,7 +1822,19 @@ fn run_session(
             .into_iter()
             .flatten()
             .min();
-            let Some(batch) = next_batch(rx, &device_index, wake) else {
+            // The records saved as changed before a restart come first, on
+            // their own: the journal is read from after them.
+            let restored = std::mem::take(&mut restored_changes);
+            let batch = if restored.is_empty() {
+                next_batch(rx, &device_index, wake)
+            } else {
+                Some(Batch::Changes {
+                    changes: Vec::new(),
+                    events: Vec::new(),
+                    positions: Vec::new(),
+                })
+            };
+            let Some(batch) = batch else {
                 STATE.set_tables_mapped(0);
                 return None;
             };
@@ -1778,6 +1908,19 @@ fn run_session(
                 walker = Walker::start(generation, devices.clone(), tx.clone());
             }
             outcome.absorb(expired);
+            if !restored.is_empty() {
+                let started = Instant::now();
+                let r = live.replay(&restored, &volumes);
+                eventlog::info(format!(
+                    "read {} changed records again in {:.1} s",
+                    restored
+                        .iter()
+                        .map(saved::VolumeChanges::len)
+                        .sum::<usize>(),
+                    started.elapsed().as_secs_f64()
+                ));
+                outcome.absorb(r);
+            }
             if !changes.is_empty() || live.settle_due(Instant::now()) {
                 outcome.absorb(live.apply(&changes, &volumes));
             }
@@ -1863,7 +2006,9 @@ fn run_session(
                 .collect(),
             live,
             can_save_tables,
-            tables_current: false,
+            tables_current,
+            base_at,
+            changes: restored_changes,
             summary,
             took,
             retry: None,
@@ -2081,7 +2226,7 @@ mod tests {
     #[test]
     fn failed_refreshes_wait_longer_each_time_up_to_twelve_hours() {
         let min = Duration::from_secs(60);
-        assert_eq!(refresh_retry(0), 15 * min);
+        assert_eq!(refresh_retry(0), min, "the last one worked");
         assert_eq!(refresh_retry(1), 15 * min);
         assert_eq!(refresh_retry(2), 30 * min);
         assert_eq!(refresh_retry(4), 120 * min);
@@ -2105,20 +2250,16 @@ mod tests {
         );
         assert_eq!(saved_lags(&[(1, 1)], &[(1, 9)]), [0]);
         let unknown = [0];
-        // Tables alone: from 64 MiB; a merge: from 192 MiB.
-        assert!(refresh_due(&[64 * mb], &unknown, Duration::ZERO, false));
-        assert!(!refresh_due(&[63 * mb], &unknown, 11 * hour, false));
-        assert!(!refresh_due(&[100 * mb], &unknown, Duration::ZERO, true));
-        assert!(refresh_due(&[192 * mb], &unknown, Duration::ZERO, true));
+        assert!(refresh_due(&[64 * mb], &unknown, Duration::ZERO));
+        assert!(!refresh_due(&[63 * mb], &unknown, 11 * hour));
         // Anything, after 12 hours; nothing, never.
-        assert!(refresh_due(&[1], &unknown, 12 * hour, true));
-        assert!(!refresh_due(&[0], &unknown, 100 * hour, false));
-        // A small journal (32 MiB): a quarter or half of it.
-        assert!(refresh_due(&[8 * mb], &[32 * mb], Duration::ZERO, false));
-        assert!(refresh_due(&[16 * mb], &[32 * mb], Duration::ZERO, true));
-        assert!(!refresh_due(&[15 * mb], &[32 * mb], Duration::ZERO, true));
+        assert!(refresh_due(&[1], &unknown, 12 * hour));
+        assert!(!refresh_due(&[0], &unknown, 100 * hour));
+        // A small journal (32 MiB): a quarter of it.
+        assert!(refresh_due(&[8 * mb], &[32 * mb], Duration::ZERO));
+        assert!(!refresh_due(&[7 * mb], &[32 * mb], Duration::ZERO));
         // Tables not current: due at once.
-        assert!(refresh_due(&[i64::MAX], &unknown, Duration::ZERO, true));
+        assert!(refresh_due(&[i64::MAX], &unknown, Duration::ZERO));
     }
 
     #[test]
@@ -2306,6 +2447,8 @@ mod tests {
             facts: Vec::new(),
             can_save_tables: false,
             tables_current: false,
+            base_at: Vec::new(),
+            changes: Vec::new(),
             summary: "test".into(),
             took: Duration::from_secs(1),
             retry: None,
@@ -2406,6 +2549,30 @@ mod tests {
         assert_eq!(applied.changed, 1);
         assert_eq!(kept.live.view().entries, 1 + 4);
         assert_eq!(kept.live.delta_len(), 4);
+    }
+
+    #[test]
+    fn a_restored_session_applies_the_saved_changes_before_anything_else() {
+        // The frozen index still has file 100, which was gone before the
+        // restart (this rig has no volume, so every record reads as gone).
+        let mut layer = layer_with(2);
+        let live = layer.compact().expect("no folder is being read");
+        assert_eq!(live.base().len(), 3);
+        let mut rig = Rig::over(&live);
+        let changes = vec![saved::VolumeChanges {
+            journal: (1, 1),
+            present: Vec::new(),
+            absent: vec![100],
+        }];
+        let ended = rig.rescan_due(Session {
+            changes: changes.clone(),
+            ..session_of(live)
+        });
+        let session = ended.session.expect("kept for a scan that fails");
+        assert!(session.changes.is_empty(), "applied once");
+        let now = session.live.changed_records().expect("nothing is read");
+        assert_eq!(now[0].absent, changes[0].absent);
+        assert_eq!(rig.store.get().live.as_ref().unwrap().entries, 2);
     }
 
     #[test]
