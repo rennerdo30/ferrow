@@ -348,27 +348,35 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
             (None, None) => None,
         }
     };
-    let pre = prefilter_bits(index, matcher, sorted.len(), options.limit, &options.cancel);
     // When the sample kept the plain walk but guessed wrong (hits that sit
     // late in the walk, such as CJK names, which sort last), the walk would
     // visit most of the index in random order. So the walk first covers
-    // only the front of the index (see `switch_fraction`); a page that is
-    // still not full then switches to the id-order bits for the rest.
-    // Queries that fill their page early never reach the switch and pay
-    // nothing.
-    let switch_chunk = (pre.is_none()
-        && matcher.has_prefilter()
-        && options.limit.is_some_and(|limit| limit > 0)
-        && sorted.len() >= PREFILTER_MIN_ENTRIES)
-        .then(|| (index.len() / switch_fraction(matcher)).div_ceil(BLOCK_SIZE));
+    // only the front of the index (`PagePlan::walk`); a page that is still
+    // not full then switches to the id-order bits for the rest.
+    let plan = plan_page(index, matcher, sorted.len(), options.limit, &options.cancel);
+    let make_bits =
+        |plan: &PagePlan| build_prefilter_bits(index, matcher, plan.anchor, &options.cancel);
+    let pre = plan.as_ref().filter(|p| p.now).map(make_bits);
+    let switch = plan
+        .as_ref()
+        .filter(|p| !p.now && options.limit.is_some_and(|limit| limit > 0));
     // The whole result, when the bits leave few entries: tested and sorted
     // here, without walking the order for them.
     let sort_few = |bits: &[u64]| -> Option<Vec<u32>> {
         if has_block_hook || options.limit.is_none() || sorted.len() != index.len() {
             return None;
         }
+        let sort = if metadata_order.is_some() {
+            options.sort
+        } else {
+            SortKey::Name
+        };
+        let few = match sort {
+            SortKey::Folder => FEW_HITS_BY_FOLDER,
+            _ => FEW_HITS,
+        };
         let count: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
-        if count > FEW_HITS.min(index.len() / FEW_HITS_SHARE) {
+        if count > few.min(index.len() / FEW_HITS_SHARE) {
             return None;
         }
         let mut hits = set_bits(bits);
@@ -379,11 +387,6 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
         if options.cancel.is_cancelled() {
             return None;
         }
-        let sort = if metadata_order.is_some() {
-            options.sort
-        } else {
-            SortKey::Name
-        };
         let descending = options.descending && (metadata_order.is_some() || reverse);
         sort_hits_in_place(index, &mut hits, sort, descending, options.limit);
         Some(hits)
@@ -506,16 +509,18 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
     };
     let total_chunks = sorted.len().div_ceil(BLOCK_SIZE);
     let mut few = bits.as_deref().filter(|_| exact).and_then(sort_few);
-    match switch_chunk {
+    let boundary = |plan: &PagePlan| plan.walk.div_ceil(BLOCK_SIZE);
+    match switch {
         _ if few.is_some() => {}
-        Some(boundary) if boundary < total_chunks => {
+        Some(plan) if boundary(plan) < total_chunks => {
+            let boundary = boundary(plan);
             scan(boundary, bits.as_deref());
             let unfilled = {
                 let state = ordered.lock().expect("query progress poisoned");
                 !state.stop && state.prefix == boundary
             };
             if unfilled && !options.cancel.is_cancelled() {
-                bits = combine(Some(build_prefilter_bits(index, matcher, &options.cancel)));
+                bits = combine(Some(make_bits(plan)));
                 few = bits.as_deref().and_then(sort_few);
                 if few.is_none() {
                     scan(total_chunks, bits.as_deref());
@@ -544,8 +549,7 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
         hits.truncate(limit);
     }
     let visited = if sorted_few {
-        // Every entry was looked at, but not along the order.
-        index.len().saturating_sub(1)
+        index.len() // by the pass that made the bits
     } else {
         visited.into_inner()
     };
@@ -572,26 +576,62 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
 /// A first page still not full after this fraction of the walk switches to
 /// the id-order prefilter bits for the rest…
 const SWITCH_FRACTION: usize = 8;
-/// …and after this one when a pass over the name arena makes the bits: that
-/// pass costs about as much as walking this fraction of the index (names in
-/// name order are random memory accesses).
+/// …and after this one when a pass over the name arena makes the bits and
+/// hardly any name has the anchor: that pass costs about as much as walking
+/// this fraction of the index (names in name order are random memory
+/// accesses).
 const ARENA_SWITCH_FRACTION: usize = 64;
+/// The pass stops at each name with the anchor and tests the entry. If every
+/// name had it, that would cost about as much as walking this fraction more.
+const ANCHOR_WALK_FRACTION: usize = 4;
 /// With at most this many marked entries (and at most 1 in
 /// [`FEW_HITS_SHARE`]), testing and sorting them is cheaper than looking for
 /// them along the whole order.
 const FEW_HITS: usize = 32_768;
+/// The same in folder order, where a comparison walks up two paths.
+const FEW_HITS_BY_FOLDER: usize = FEW_HITS / 8;
 const FEW_HITS_SHARE: usize = 128;
-/// A pass over the name arena is this many times cheaper per entry than
-/// testing the entries of the blocks a trigram plan leaves.
-const ARENA_ADVANTAGE: usize = 8;
+/// A count tests the blocks a trigram plan leaves when they are at most this
+/// fraction of all, without a look at the anchor…
+const FEW_BLOCKS_SHARE: usize = 8;
+/// …and otherwise too, unless the anchor is this many times rarer than those
+/// blocks: then a pass over the name arena is cheaper.
+const RARE_ANCHOR: usize = 4;
 
-fn switch_fraction<M: EntryMatcher>(matcher: &M) -> usize {
-    if matcher.arena_anchor().is_some() {
-        ARENA_SWITCH_FRACTION
-    } else {
-        SWITCH_FRACTION
+/// How many of the sampled entries have the anchor in their name. The runs
+/// are the ones [`plan_page`] samples.
+fn sample_anchor(index: &Index, anchor: ArenaAnchor<'_>, cancel: &CancelToken) -> (usize, usize) {
+    let (mut anchored, mut sampled) = (0, 0);
+    for run in 0..PREFILTER_SAMPLE_RUNS {
+        let range = sample_run(index, run);
+        sampled += range.len();
+        scan_arena(index, anchor, range, cancel, |_| anchored += 1);
     }
+    (anchored, sampled)
 }
+
+/// The ids of one run of the sample.
+fn sample_run(index: &Index, run: usize) -> std::ops::Range<usize> {
+    let start = run * (index.len() / PREFILTER_SAMPLE_RUNS);
+    start..(start + PREFILTER_SAMPLE_RUN).min(index.len())
+}
+
+/// Whether most names have the anchor: a pass over the name arena would stop
+/// at them all, and testing every entry is as cheap.
+fn is_common((anchored, sampled): (usize, usize)) -> bool {
+    anchored * 2 > sampled
+}
+
+/// How the prefilter bits help to fill a page (see [`plan_page`]).
+struct PagePlan<'a> {
+    /// Make them before the walk.
+    now: bool,
+    /// Else: make them when the page is not full after this many entries.
+    walk: usize,
+    /// Make them with a pass over the name arena.
+    anchor: Option<ArenaAnchor<'a>>,
+}
+
 /// Indexes smaller than this always use the plain ordered scan.
 const PREFILTER_MIN_ENTRIES: usize = 1 << 16;
 /// Selectivity sample: this many runs of `PREFILTER_SAMPLE_RUN` consecutive
@@ -609,41 +649,51 @@ const PREFILTER_SAMPLE_RUN: usize = 1_024;
 /// visits nearly every entry that way before the page fills; a sequential
 /// pass plus one bit test per visited entry is several times cheaper. A
 /// broad filter fills the page within a few blocks and keeps the plain scan.
-/// The bits only skip entries; every hit still runs the full matcher.
-fn prefilter_bits<M: EntryMatcher>(
+/// The bits only skip entries: unless the cheap conjuncts are the whole query,
+/// what they leave is tested in full.
+fn plan_page<'a, M: EntryMatcher>(
     index: &Index,
-    matcher: &M,
+    matcher: &'a M,
     candidates: usize,
     limit: Option<usize>,
     cancel: &CancelToken,
-) -> Option<Vec<u64>> {
+) -> Option<PagePlan<'a>> {
     let n = index.len();
     if !matcher.has_prefilter() || candidates < PREFILTER_MIN_ENTRIES {
         return None;
     }
+    let anchor = matcher.arena_anchor();
     // Evenly spaced runs of consecutive ids: sequential reads. `passed`
     // counts the cheap conjuncts (what the bits would keep), `hits` the
     // whole query (how soon the page fills); the full matcher runs only
     // where the cheap part passed.
-    let stride = n / PREFILTER_SAMPLE_RUNS;
     let (mut sampled, mut passed, mut hits) = (0usize, 0usize, 0usize);
+    let mut anchored = 0usize;
     let mut scratch = Scratch::default();
-    let use_prefilter = matcher.has_prefilter();
+    let keep_walking = |anchored: usize, sampled: usize| {
+        let anchor = anchor.filter(|_| !is_common((anchored, sampled)));
+        let most = n / SWITCH_FRACTION;
+        let walk = if anchor.is_some() {
+            let stops = n.saturating_mul(anchored) / (sampled * ANCHOR_WALK_FRACTION);
+            (n / ARENA_SWITCH_FRACTION + stops).min(most)
+        } else {
+            most
+        };
+        PagePlan {
+            now: false,
+            walk,
+            anchor,
+        }
+    };
     for run in 0..PREFILTER_SAMPLE_RUNS {
-        let start = run * stride;
-        for id in start..(start + PREFILTER_SAMPLE_RUN).min(n) {
+        let range = sample_run(index, run);
+        for id in range.clone() {
             sampled += 1;
-            if use_prefilter {
-                if matcher.prefilter(index, id as u32, &mut scratch, cancel) {
-                    passed += 1;
-                    if limit.is_some() {
-                        hits +=
-                            usize::from(matcher.matches(index, id as u32, &mut scratch, cancel));
-                    }
-                }
-            } else if matcher.matches(index, id as u32, &mut scratch, cancel) {
+            if matcher.prefilter(index, id as u32, &mut scratch, cancel) {
                 passed += 1;
-                hits += 1;
+                if limit.is_some() {
+                    hits += usize::from(matcher.matches(index, id as u32, &mut scratch, cancel));
+                }
             }
         }
         if cancel.is_cancelled() {
@@ -653,41 +703,44 @@ fn prefilter_bits<M: EntryMatcher>(
         // is clear, so it pays for one run, not eight: the cheap part keeps
         // most entries (bits would skip little), or the page is expected to
         // fill within a small part of the index.
+        if passed * 2 > sampled {
+            // All of them have the anchor, if there is one.
+            return Some(keep_walking(passed, sampled));
+        }
+        if let Some(anchor) = anchor {
+            scan_arena(index, anchor, range, cancel, |_| anchored += 1);
+        }
         let fills_early =
             limit.is_some_and(|limit| hits > 0 && limit.saturating_mul(sampled) / hits <= n / 64);
-        if passed * 2 > sampled || fills_early {
-            return None;
+        if fills_early {
+            return Some(keep_walking(anchored, sampled));
         }
     }
-    let build = match limit {
+    let mut plan = keep_walking(anchored, sampled);
+    plan.now = match limit {
         // Every candidate is visited; skip only when most pass anyway.
         None => passed * 2 < sampled,
         // Expected visits to fill the page: limit / hit rate.
         Some(limit) => {
-            hits == 0
-                || (limit.saturating_mul(sampled) / hits).min(candidates)
-                    > n / switch_fraction(matcher)
+            hits == 0 || (limit.saturating_mul(sampled) / hits).min(candidates) > plan.walk
         }
     };
-    if !build {
-        return None;
-    }
-    Some(build_prefilter_bits(index, matcher, cancel))
+    Some(plan)
 }
 
-/// Call `found` for every entry of one [`BLOCK_SIZE`] chunk whose name has
-/// the anchor, in id order. `memmem` runs over the chunk's part of the name
-/// arena in one piece, at full SIMD bandwidth, instead of starting again for
-/// every name: several times cheaper than testing each entry.
+/// Call `found` for every entry in `ids` whose name has the anchor, in id
+/// order. `memmem` runs over their part of the name arena in one piece, at
+/// full SIMD bandwidth, instead of starting again for every name: several
+/// times cheaper than testing each entry while few names have the anchor.
 #[inline]
-fn scan_arena_chunk(
+fn scan_arena(
     index: &Index,
     (finder, case_sensitive, _): ArenaAnchor<'_>,
-    chunk: usize,
+    ids: std::ops::Range<usize>,
     cancel: &CancelToken,
     mut found: impl FnMut(usize),
 ) {
-    if cancel.is_cancelled() {
+    if ids.is_empty() || cancel.is_cancelled() {
         return;
     }
     let n = index.len();
@@ -699,8 +752,7 @@ fn scan_arena_chunk(
         index.folded_arena()
     };
     let needle_len = finder.needle().len();
-    let start = chunk * BLOCK_SIZE;
-    let end = (start + BLOCK_SIZE).min(n);
+    let std::ops::Range { start, end } = ids;
     let byte_start = name_off[start] as usize;
     let byte_end = if end == n {
         arena.len()
@@ -733,6 +785,12 @@ fn scan_arena_chunk(
             found(id);
         }
     }
+}
+
+/// The ids of one [`BLOCK_SIZE`] chunk.
+fn chunk_ids(index: &Index, chunk: usize) -> std::ops::Range<usize> {
+    let start = chunk * BLOCK_SIZE;
+    start..(start + BLOCK_SIZE).min(index.len())
 }
 
 /// The matches among `ids`, in the same order.
@@ -772,16 +830,18 @@ fn set_bits(bits: &[u64]) -> Vec<u32> {
 fn build_prefilter_bits<M: EntryMatcher>(
     index: &Index,
     matcher: &M,
+    anchor: Option<ArenaAnchor<'_>>,
     cancel: &CancelToken,
 ) -> Vec<u64> {
     let n = index.len();
     let mut bits = vec![0u64; n.div_ceil(64)];
-    if let Some(anchor) = matcher.arena_anchor() {
+    if let Some(anchor) = anchor {
         bits.par_chunks_mut(BLOCK_SIZE / 64)
             .enumerate()
             .for_each_init(Scratch::default, |scratch, (chunk, words)| {
-                let start = chunk * BLOCK_SIZE;
-                scan_arena_chunk(index, anchor, chunk, cancel, |id| {
+                let ids = chunk_ids(index, chunk);
+                let start = ids.start;
+                scan_arena(index, anchor, ids, cancel, |id| {
                     if matcher.prefilter_after_anchor(index, id as u32, anchor.2, scratch, cancel) {
                         words[(id - start) / 64] |= 1 << (id % 64);
                     }
@@ -1067,6 +1127,43 @@ fn count_impl<const TIMED: bool>(
     (result, timings)
 }
 
+/// The cheapest way to count: the blocks a trigram plan leaves, else a pass
+/// over the name arena for the anchor, else (neither) a test of every entry.
+fn plan_count<'a, M: EntryMatcher>(
+    index: &Index,
+    matcher: &'a M,
+    cancel: &CancelToken,
+) -> (Option<Vec<u64>>, Option<ArenaAnchor<'a>>) {
+    let anchor = matcher.arena_anchor();
+    let mask = if index.len() >= TRIGRAM_MIN_ENTRIES
+        && let Some(plan) = matcher.trigram_plan()
+        && let Some(tri) = index.trigrams_or_build(&cancel.flag)
+    {
+        let mask = plan.eval(tri);
+        let left: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+        (left * 5 <= tri.num_blocks() * 4).then_some((mask, left, tri.num_blocks()))
+    } else {
+        None
+    };
+    match (mask, anchor) {
+        (Some((mask, left, blocks)), Some(anchor)) if left * FEW_BLOCKS_SHARE > blocks => {
+            let (anchored, sampled) = sample_anchor(index, anchor, cancel);
+            if anchored * RARE_ANCHOR * blocks <= sampled * left {
+                (None, Some(anchor))
+            } else {
+                (Some(mask), None)
+            }
+        }
+        (Some((mask, ..)), _) => (Some(mask), None),
+        (None, Some(anchor))
+            if M::RETESTS_ANCHOR && is_common(sample_anchor(index, anchor, cancel)) =>
+        {
+            (None, None)
+        }
+        (None, anchor) => (None, anchor),
+    }
+}
+
 fn count_prepared<const TIMED: bool, M: EntryMatcher>(
     index: &Index,
     matcher: &M,
@@ -1077,21 +1174,10 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
     let mut timings = QueryTimings::default();
     let candidates = matcher.candidates(index);
     let use_candidates = candidates.len() < index.len();
-    let block_mask = if !use_candidates
-        && index.len() >= TRIGRAM_MIN_ENTRIES
-        && let Some(plan) = matcher.trigram_plan()
-        && let Some(tri) = index.trigrams_or_build(&cancel.flag)
-    {
-        let mask = plan.eval(tri);
-        let surviving: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
-        let sparse = if matcher.arena_anchor().is_some() {
-            surviving * ARENA_ADVANTAGE <= tri.num_blocks()
-        } else {
-            surviving * 5 <= tri.num_blocks() * 4
-        };
-        sparse.then_some(mask)
+    let (block_mask, anchor) = if use_candidates {
+        (None, None)
     } else {
-        None
+        plan_count(index, matcher, cancel)
     };
     if let Some(t) = started {
         timings.prepare = t.elapsed();
@@ -1157,12 +1243,12 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
                 local
             })
             .sum()
-    } else if let Some(anchor) = matcher.arena_anchor() {
+    } else if let Some(anchor) = anchor {
         (0..index.len().div_ceil(BLOCK_SIZE))
             .into_par_iter()
             .map_init(Scratch::default, |scratch, chunk| {
                 let mut local = 0usize;
-                scan_arena_chunk(index, anchor, chunk, cancel, |id| {
+                scan_arena(index, anchor, chunk_ids(index, chunk), cancel, |id| {
                     let shown = allowed.is_none_or(|bits| bits[id / 64] >> (id % 64) & 1 != 0);
                     local += usize::from(
                         shown
@@ -1233,6 +1319,64 @@ mod tests {
             .iter()
             .map(|&id| String::from_utf8(idx.name(id).to_vec()).unwrap())
             .collect()
+    }
+
+    /// Pictures together, as on a real disk, among names with a rare word.
+    fn clustered() -> Index {
+        let b = IndexBuilder::new();
+        let root = b.add_root(b"root", flags::DIR);
+        for i in 0..100_000 {
+            let name = match i {
+                _ if i / 1_024 % 5 == 0 => format!("holiday {i}.jpg"),
+                _ if i % 1_000 == 7 => format!("main 報告 {i}.rs"),
+                _ => format!("main {i}.rs"),
+            };
+            b.add(root, name.as_bytes(), 0);
+        }
+        b.freeze()
+    }
+
+    fn general(query: &str) -> matcher::GeneralMatcher {
+        match Matcher::new(&Query::parse(query).unwrap()) {
+            Matcher::General(m) => m,
+            Matcher::Plain(_) => panic!("{query} is a plain query"),
+        }
+    }
+
+    /// A pass over the name arena stops at every name with the anchor: with
+    /// a common one the walk goes on as long as without the pass.
+    #[test]
+    fn a_common_letter_does_not_end_the_walk_early() {
+        let index = clustered();
+        let n = index.len();
+        let cancel = CancelToken::new();
+        let plan = |matcher: &matcher::GeneralMatcher| {
+            let plan = plan_page(&index, matcher, n, Some(2_000), &cancel).unwrap();
+            (plan.walk, plan.anchor.is_some())
+        };
+        assert_eq!(plan(&general("path:src i")), (n / SWITCH_FRACTION, false));
+        assert_eq!(plan(&general("ext:jpg a")), (n / SWITCH_FRACTION, false));
+        let (walk, anchor) = plan(&general("path:src 7"));
+        assert!(anchor && walk > n / 16, "two names of five: {walk}");
+        let (walk, anchor) = plan(&general("path:src 報告"));
+        assert!(anchor && walk < n / 60, "one name of a thousand: {walk}");
+    }
+
+    #[test]
+    fn a_count_uses_the_cheapest_way() {
+        let index = clustered();
+        let cancel = CancelToken::new();
+        let way = |matcher: &matcher::GeneralMatcher| {
+            let (blocks, anchor) = plan_count(&index, matcher, &cancel);
+            (blocks.is_some(), anchor.is_some())
+        };
+        // One block in five has pictures.
+        assert_eq!(way(&general("ext:jpg a")), (true, false));
+        assert_eq!(way(&general("pic: 7")), (true, false));
+        // One name of a thousand, in a fifth of the blocks.
+        assert_eq!(way(&general("*報告*")), (false, true));
+        // Every name, and no trigram.
+        assert_eq!(way(&general("path:src i")), (false, false));
     }
 
     #[test]

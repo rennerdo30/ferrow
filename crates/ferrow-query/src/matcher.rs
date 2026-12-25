@@ -632,6 +632,8 @@ pub(crate) type ArenaAnchor<'a> = (&'a memmem::Finder<'static>, bool, usize);
 
 pub(crate) trait EntryMatcher: Sync {
     const CANCELLABLE_TERM: bool;
+    /// `matches_after_anchor` tests the anchor's term again.
+    const RETESTS_ANCHOR: bool = true;
     fn candidates<'a>(&self, index: &'a Index) -> &'a [u32] {
         index.sorted()
     }
@@ -691,6 +693,7 @@ pub(crate) struct PlainMatcher {
 }
 impl EntryMatcher for PlainMatcher {
     const CANCELLABLE_TERM: bool = false;
+    const RETESTS_ANCHOR: bool = false;
     #[inline]
     fn matches(&self, index: &Index, id: u32, _: &mut Scratch, _: &CancelToken) -> bool {
         self.test(index, id)
