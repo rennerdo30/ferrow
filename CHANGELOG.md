@@ -2,6 +2,10 @@
 
 Release notes for each version. The release workflow copies a version's section into its GitHub release.
 
+## 0.1.0-beta.26
+
+- **Fixed: ordinary work made the service read every drive again.** Deleting a folder tree and creating new files right after it (builds, git and package managers do this all the time) could look to the service like a folder that had moved below itself, because Windows gives new files the file-table entries of the deleted ones. It then read the whole file table of every drive: on a PC with 17.5 million files 3 times in 2 hours, each time 48 s of heavy CPU and about 30 GB read. The service now looks at the few folders in question again (one file-table entry each) and waits up to 30 seconds for a move that is not reported yet; only if that does not help does it still scan. Tested with 200 random sequences of moves, deletes and reused entries that must end exactly as a fresh scan does; not yet measured on that PC.
+
 ## 0.1.0-beta.25
 
 - **Fixed: pasting into text fields.** Ctrl+V and Shift+Insert now paste text copied in any program into the search box (the first paste after starting Ferrow used to do nothing) and into the Settings fields such as the network folder path and the service account (they used to paste only text copied inside Ferrow).
