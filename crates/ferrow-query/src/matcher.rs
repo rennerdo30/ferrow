@@ -626,8 +626,14 @@ fn metadata(filter: &MetadataFilter, index: &Index, id: u32) -> bool {
         MetadataFilter::Attributes(all) => index.attributes(id).is_some_and(|a| a & all == *all),
     }
 }
+/// What an arena scan looks for: the finder, whether it is case-sensitive,
+/// and which of the query's terms it is.
+pub(crate) type ArenaAnchor<'a> = (&'a memmem::Finder<'static>, bool, usize);
+
 pub(crate) trait EntryMatcher: Sync {
     const CANCELLABLE_TERM: bool;
+    /// `matches_after_anchor` tests the anchor's term again.
+    const RETESTS_ANCHOR: bool = true;
     fn candidates<'a>(&self, index: &'a Index) -> &'a [u32] {
         index.sorted()
     }
@@ -642,13 +648,28 @@ pub(crate) trait EntryMatcher: Sync {
     fn prefilter(&self, _index: &Index, _id: u32, _: &mut Scratch, _: &CancelToken) -> bool {
         true
     }
+    /// Whether `prefilter` is the whole query, not only a part of it.
+    fn prefilter_is_exact(&self) -> bool {
+        false
+    }
+    /// `prefilter` for an entry whose name has the `arena_anchor`.
+    fn prefilter_after_anchor(
+        &self,
+        index: &Index,
+        id: u32,
+        _skip_idx: usize,
+        scratch: &mut Scratch,
+        cancel: &CancelToken,
+    ) -> bool {
+        self.prefilter(index, id, scratch, cancel)
+    }
     /// Optional block-level trigram filter plan (zero false negatives).
     fn trigram_plan(&self) -> Option<&TrigramPlan> {
         None
     }
     /// Optional contiguous-arena SIMD scan anchor: `(finder, case_sensitive, skip_idx)`
     /// for queries where every hit must contain `finder` in its name.
-    fn arena_anchor(&self) -> Option<(&memmem::Finder<'static>, bool, usize)> {
+    fn arena_anchor(&self) -> Option<ArenaAnchor<'_>> {
         None
     }
     /// Test all conditions other than the `arena_anchor` term `skip_idx`.
@@ -672,6 +693,7 @@ pub(crate) struct PlainMatcher {
 }
 impl EntryMatcher for PlainMatcher {
     const CANCELLABLE_TERM: bool = false;
+    const RETESTS_ANCHOR: bool = false;
     #[inline]
     fn matches(&self, index: &Index, id: u32, _: &mut Scratch, _: &CancelToken) -> bool {
         self.test(index, id)
@@ -688,10 +710,24 @@ impl EntryMatcher for PlainMatcher {
     fn prefilter(&self, index: &Index, id: u32, _: &mut Scratch, _: &CancelToken) -> bool {
         self.test(index, id)
     }
+    fn prefilter_is_exact(&self) -> bool {
+        true
+    }
+    #[inline]
+    fn prefilter_after_anchor(
+        &self,
+        index: &Index,
+        id: u32,
+        skip_idx: usize,
+        scratch: &mut Scratch,
+        cancel: &CancelToken,
+    ) -> bool {
+        self.matches_after_anchor(index, id, skip_idx, scratch, cancel)
+    }
     fn trigram_plan(&self) -> Option<&TrigramPlan> {
         self.trigrams.as_ref()
     }
-    fn arena_anchor(&self) -> Option<(&memmem::Finder<'static>, bool, usize)> {
+    fn arena_anchor(&self) -> Option<ArenaAnchor<'_>> {
         let idx = self.anchor?;
         let (finder, _, case_sensitive) = &self.finders[idx];
         Some((finder, *case_sensitive, idx))
@@ -809,6 +845,9 @@ pub(crate) struct GeneralMatcher {
     /// `cheap` in `new`): no path rebuild, no regex, no parent chain.
     prefilter: Vec<Expr>,
     trigrams: Option<TrigramPlan>,
+    /// The longest text every hit has in its name: a term, and for a
+    /// wildcard which of its pieces.
+    anchor: Option<(usize, Option<usize>)>,
 }
 impl EntryMatcher for GeneralMatcher {
     const CANCELLABLE_TERM: bool = true;
@@ -836,9 +875,52 @@ impl EntryMatcher for GeneralMatcher {
             .iter()
             .all(|e| self.eval(e, index, id, scratch, cancel))
     }
+    fn prefilter_is_exact(&self) -> bool {
+        self.prefilter.len() == conjuncts(self.expression.as_ref()).len()
+    }
     fn trigram_plan(&self) -> Option<&TrigramPlan> {
         self.trigrams.as_ref()
     }
+    fn arena_anchor(&self) -> Option<ArenaAnchor<'_>> {
+        let (term, piece) = self.anchor?;
+        let p = &self.terms[term];
+        let finder = piece.map_or(&p.finder, |piece| &p.pieces[piece]);
+        Some((finder, p.term.case_sensitive, term))
+    }
+}
+/// The parts of an expression that must all hold.
+fn conjuncts(expression: Option<&Expr>) -> &[Expr] {
+    match expression {
+        None => &[],
+        Some(Expr::And(all)) => all,
+        Some(one) => std::slice::from_ref(one),
+    }
+}
+/// See [`GeneralMatcher::anchor`].
+fn anchor(expression: Option<&Expr>, terms: &[Prepared]) -> Option<(usize, Option<usize>)> {
+    let mut best: Option<(usize, usize, Option<usize>)> = None;
+    let mut offer = |needle: &[u8], term, piece| {
+        if needle.len() > best.map_or(0, |(len, ..)| len) {
+            best = Some((needle.len(), term, piece));
+        }
+    };
+    for part in conjuncts(expression) {
+        let Expr::Term(i) = part else { continue };
+        let p = &terms[*i];
+        if p.term.negated || p.term.path {
+            continue;
+        }
+        match p.term.pattern {
+            Pattern::Literal => offer(&p.needle, *i, None),
+            Pattern::Wildcard => {
+                for (at, piece) in p.pieces.iter().enumerate() {
+                    offer(piece.needle(), *i, Some(at));
+                }
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, term, piece)| (term, piece))
 }
 impl GeneralMatcher {
     /// A required anchored name prefix narrows the existing sorted order.
@@ -957,11 +1039,13 @@ impl GeneralMatcher {
         };
         let terms: Vec<Prepared> = query.terms.iter().map(Prepared::new).collect();
         let trigrams = expression.as_ref().and_then(|e| expr_trigrams(e, &terms));
+        let anchor = anchor(expression.as_ref(), &terms);
         Self {
             terms,
             expression,
             prefilter,
             trigrams,
+            anchor,
         }
     }
 
