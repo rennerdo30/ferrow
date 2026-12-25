@@ -361,15 +361,10 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
         && options.limit.is_some_and(|limit| limit > 0)
         && sorted.len() >= PREFILTER_MIN_ENTRIES)
         .then(|| (index.len() / switch_fraction(matcher)).div_ceil(BLOCK_SIZE));
-    // The whole result, when the bits hold exactly the matches and few of
-    // them: sorted here, without walking the order for them.
+    // The whole result, when the bits leave few entries: tested and sorted
+    // here, without walking the order for them.
     let sort_few = |bits: &[u64]| -> Option<Vec<u32>> {
-        if has_block_hook
-            || options.limit.is_none()
-            || matcher.arena_anchor().is_none()
-            || sorted.len() != index.len()
-            || options.cancel.is_cancelled()
-        {
+        if has_block_hook || options.limit.is_none() || sorted.len() != index.len() {
             return None;
         }
         let count: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
@@ -377,6 +372,13 @@ fn search_prepared<const TIMED: bool, M: EntryMatcher>(
             return None;
         }
         let mut hits = set_bits(bits);
+        if !matcher.prefilter_is_exact() {
+            hits = keep_matches(index, matcher, &hits, &options.cancel);
+        }
+        // A cancelled pass marked or tested only a part.
+        if options.cancel.is_cancelled() {
+            return None;
+        }
         let sort = if metadata_order.is_some() {
             options.sort
         } else {
@@ -574,8 +576,9 @@ const SWITCH_FRACTION: usize = 8;
 /// pass costs about as much as walking this fraction of the index (names in
 /// name order are random memory accesses).
 const ARENA_SWITCH_FRACTION: usize = 64;
-/// With at most this many hits (and at most 1 in [`FEW_HITS_SHARE`] entries),
-/// sorting them is cheaper than looking for them along the whole order.
+/// With at most this many marked entries (and at most 1 in
+/// [`FEW_HITS_SHARE`]), testing and sorting them is cheaper than looking for
+/// them along the whole order.
 const FEW_HITS: usize = 32_768;
 const FEW_HITS_SHARE: usize = 128;
 /// A pass over the name arena is this many times cheaper per entry than
@@ -672,19 +675,17 @@ fn prefilter_bits<M: EntryMatcher>(
     Some(build_prefilter_bits(index, matcher, cancel))
 }
 
-/// Call `hit` for every match among the entries of one [`BLOCK_SIZE`] chunk,
-/// in id order. `memmem` runs over the chunk's part of the name arena in one
-/// piece, at full SIMD bandwidth, instead of starting again for every name:
-/// several times cheaper than testing each entry.
+/// Call `found` for every entry of one [`BLOCK_SIZE`] chunk whose name has
+/// the anchor, in id order. `memmem` runs over the chunk's part of the name
+/// arena in one piece, at full SIMD bandwidth, instead of starting again for
+/// every name: several times cheaper than testing each entry.
 #[inline]
-fn scan_arena_chunk<M: EntryMatcher>(
+fn scan_arena_chunk(
     index: &Index,
-    matcher: &M,
-    (finder, case_sensitive, skip_idx): ArenaAnchor<'_>,
+    (finder, case_sensitive, _): ArenaAnchor<'_>,
     chunk: usize,
-    scratch: &mut Scratch,
     cancel: &CancelToken,
-    mut hit: impl FnMut(usize),
+    mut found: impl FnMut(usize),
 ) {
     if cancel.is_cancelled() {
         return;
@@ -715,10 +716,10 @@ fn scan_arena_chunk<M: EntryMatcher>(
             break;
         }
         steps += 1;
-        let Some(found) = finder.find(&slice[pos..]) else {
+        let Some(at) = finder.find(&slice[pos..]) else {
             break;
         };
-        let rel = pos + found;
+        let rel = pos + at;
         while id + 1 < end && (name_off[id + 1] as usize - byte_start) <= rel {
             id += 1;
         }
@@ -728,12 +729,29 @@ fn scan_arena_chunk<M: EntryMatcher>(
         // match (no valid hit can start later inside `id`) advance directly
         // to the first byte of `id + 1`.
         pos = entry_end;
-        if rel + needle_len <= entry_end
-            && matcher.matches_after_anchor(index, id as u32, skip_idx, scratch, cancel)
-        {
-            hit(id);
+        if rel + needle_len <= entry_end {
+            found(id);
         }
     }
+}
+
+/// The matches among `ids`, in the same order.
+fn keep_matches<M: EntryMatcher>(
+    index: &Index,
+    matcher: &M,
+    ids: &[u32],
+    cancel: &CancelToken,
+) -> Vec<u32> {
+    ids.par_chunks(CANCEL_INTERVAL)
+        .map_init(Scratch::default, |scratch, ids| {
+            if cancel.is_cancelled() {
+                return Vec::new();
+            }
+            let matches = |id: &u32| matcher.matches(index, *id, scratch, cancel);
+            ids.iter().copied().filter(matches).collect()
+        })
+        .flatten_iter()
+        .collect()
 }
 
 /// The ids whose bit is set, in id order.
@@ -750,7 +768,7 @@ fn set_bits(bits: &[u64]) -> Vec<u32> {
 }
 
 /// One parallel id-order pass marking the entries that pass the matcher's
-/// cheap conjuncts (with an arena anchor: exactly the matches).
+/// cheap conjuncts.
 fn build_prefilter_bits<M: EntryMatcher>(
     index: &Index,
     matcher: &M,
@@ -763,8 +781,10 @@ fn build_prefilter_bits<M: EntryMatcher>(
             .enumerate()
             .for_each_init(Scratch::default, |scratch, (chunk, words)| {
                 let start = chunk * BLOCK_SIZE;
-                scan_arena_chunk(index, matcher, anchor, chunk, scratch, cancel, |id| {
-                    words[(id - start) / 64] |= 1 << (id % 64);
+                scan_arena_chunk(index, anchor, chunk, cancel, |id| {
+                    if matcher.prefilter_after_anchor(index, id as u32, anchor.2, scratch, cancel) {
+                        words[(id - start) / 64] |= 1 << (id % 64);
+                    }
                 });
             });
         return bits;
@@ -1142,9 +1162,13 @@ fn count_prepared<const TIMED: bool, M: EntryMatcher>(
             .into_par_iter()
             .map_init(Scratch::default, |scratch, chunk| {
                 let mut local = 0usize;
-                scan_arena_chunk(index, matcher, anchor, chunk, scratch, cancel, |id| {
-                    local +=
-                        usize::from(allowed.is_none_or(|bits| bits[id / 64] >> (id % 64) & 1 != 0));
+                scan_arena_chunk(index, anchor, chunk, cancel, |id| {
+                    let shown = allowed.is_none_or(|bits| bits[id / 64] >> (id % 64) & 1 != 0);
+                    local += usize::from(
+                        shown
+                            && matcher
+                                .matches_after_anchor(index, id as u32, anchor.2, scratch, cancel),
+                    );
                 });
                 local
             })

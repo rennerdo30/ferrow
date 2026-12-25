@@ -1,11 +1,11 @@
-//! First pages that one pass over the name arena answers: few hits sorted
-//! directly, many hits as bits for the walk, and pages that switch to that
-//! pass because the walk found nothing at the front.
+//! First pages that one pass over the name arena answers: few entries tested
+//! and sorted directly, many as bits for the walk, and pages that switch to
+//! that pass because the walk found nothing at the front.
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ferrow_index::{ColumnSet, EntryMetadata, Index, IndexBuilder, ROOT_PARENT, SortStatus};
-use ferrow_query::{CancelToken, Query, SearchOptions, SortKey, count, search};
+use ferrow_index::{ColumnSet, EntryMetadata, Index, IndexBuilder, ROOT_PARENT, SortStatus, flags};
+use ferrow_query::{CancelToken, Query, SearchOptions, SortKey, count, count_allowed, search};
 
 const ENTRIES: u64 = 100_000;
 
@@ -25,21 +25,73 @@ fn name(i: u64) -> String {
     }
 }
 
-fn modified(i: u64) -> i64 {
-    ((i * 7_919) % ENTRIES) as i64 * 10_000_000
+fn in_docs(i: u64) -> bool {
+    i.is_multiple_of(3)
+}
+
+fn metadata(i: u64) -> EntryMetadata {
+    EntryMetadata {
+        size: Some(if i.is_multiple_of(7) { 10 } else { 5_000 }),
+        modified: Some(((i * 7_919) % ENTRIES) as i64 * 10_000_000),
+        ..Default::default()
+    }
 }
 
 fn fixture() -> Index {
     let builder = IndexBuilder::with_columns(ColumnSet::DEFAULT);
+    let docs = builder.add(ROOT_PARENT, b"docs", flags::DIR);
+    let music = builder.add(ROOT_PARENT, b"music", flags::DIR);
     for i in 0..ENTRIES {
-        let meta = EntryMetadata {
-            modified: Some(modified(i)),
-            ..Default::default()
-        };
-        builder.add_with_metadata(ROOT_PARENT, name(i).as_bytes(), 0, meta);
+        let folder = if in_docs(i) { docs } else { music };
+        builder.add_with_metadata(folder, name(i).as_bytes(), 0, metadata(i));
     }
     builder.freeze()
 }
+
+type Keep = fn(u64, &str) -> bool;
+const QUERIES: [(&str, Keep); 19] = [
+    // Names only.
+    ("文書", |_, n| n.contains("文書")),
+    ("報告", |_, n| n.contains("報告")),
+    ("文書 !7", |_, n| n.contains("文書") && !n.contains('7')),
+    ("report 2024", |_, n| {
+        n.to_lowercase().contains("report") && n.contains("2024")
+    }),
+    ("case:Report", |_, n| n.contains("Report")),
+    ("report !2024", |_, n| {
+        n.to_lowercase().contains("report") && !n.contains("2024")
+    }),
+    ("報告 zz", |_, _| false),
+    // A name and something else.
+    ("path:docs 文書", |i, n| in_docs(i) && n.contains("文書")),
+    ("path:docs 報告", |i, n| in_docs(i) && n.contains("報告")),
+    ("!path:docs case:Report", |i, n| {
+        !in_docs(i) && n.contains("Report")
+    }),
+    ("path:nowhere 報告", |_, _| false),
+    ("path:docs 2024 !report", |i, n| {
+        in_docs(i) && n.contains("2024") && !n.to_lowercase().contains("report")
+    }),
+    ("size:<1kb 報告", |i, n| {
+        i.is_multiple_of(7) && n.contains("報告")
+    }),
+    ("報告 regex:3$", |_, n| {
+        n.contains("報告") && n.ends_with('3')
+    }),
+    ("folder:文書", |_, _| false),
+    // Wildcards.
+    ("*.txt", |_, n| n.ends_with(".txt")),
+    ("*告*5?", |_, n| {
+        n.contains('告') && n.as_bytes()[n.len() - 2] == b'5'
+    }),
+    ("path:docs *report*2024*", |i, n| {
+        in_docs(i) && n.starts_with("Report 2024")
+    }),
+    // No text that every match has.
+    ("<文書|報告> path:docs", |i, n| {
+        in_docs(i) && (n.contains("文書") || n.contains("報告"))
+    }),
+];
 
 #[test]
 fn pages_of_an_arena_scan_match_the_oracle() {
@@ -50,8 +102,9 @@ fn pages_of_an_arena_scan_match_the_oracle() {
         ticket.wait_timeout(std::time::Duration::from_secs(30)),
         SortStatus::Ready
     );
-    let dates: HashMap<String, i64> = (0..ENTRIES).map(|i| (name(i), modified(i))).collect();
-    let name_of = |id: u32| std::str::from_utf8(index.name(id)).unwrap();
+    let numbers: HashMap<String, u64> = (0..ENTRIES).map(|i| (name(i), i)).collect();
+    // `None` for the two folders, which no query matches.
+    let number = |id: u32| numbers.get(std::str::from_utf8(index.name(id)).unwrap());
     // Two of three entries are visible.
     let mut visible = vec![0u64; index.len().div_ceil(64)];
     for id in (0..index.len()).filter(|id| id % 3 != 0) {
@@ -59,32 +112,21 @@ fn pages_of_an_arena_scan_match_the_oracle() {
     }
     let visible = Arc::new(visible);
 
-    type Keep = fn(&str) -> bool;
-    let queries: [(&str, Keep); 7] = [
-        ("文書", |n| n.contains("文書")),
-        ("報告", |n| n.contains("報告")),
-        ("文書 !7", |n| n.contains("文書") && !n.contains('7')),
-        ("report 2024", |n| {
-            n.to_lowercase().contains("report") && n.contains("2024")
-        }),
-        ("case:Report", |n| n.contains("Report")),
-        ("report !2024", |n| {
-            n.to_lowercase().contains("report") && !n.contains("2024")
-        }),
-        ("報告 zz", |_| false),
-    ];
-    for (text, keep) in queries {
+    for (text, keep) in QUERIES {
         let query = Query::parse(text).unwrap();
         let by_name: Vec<u32> = index
             .sorted()
             .iter()
             .copied()
-            .filter(|&id| keep(name_of(id)))
+            .filter(|&id| number(id).is_some_and(|&i| keep(i, &name(i))))
             .collect();
         let mut by_date = by_name.clone();
-        by_date.sort_by_key(|&id| dates[name_of(id)]);
+        by_date.sort_by_key(|&id| metadata(*number(id).unwrap()).modified);
         let total = count(&index, &query, &CancelToken::new());
         assert_eq!(total, (by_name.len(), false), "{text}");
+        let shown = by_name.iter().filter(|&id| id % 3 != 0).count();
+        let total = count_allowed(&index, &query, &CancelToken::new(), Some(&visible));
+        assert_eq!(total, (shown, false), "{text}, some hidden");
         for (sort, order) in [(SortKey::Name, &by_name), (SortKey::Modified, &by_date)] {
             for descending in [false, true] {
                 for allowed in [None, Some(visible.clone())] {
