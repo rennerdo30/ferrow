@@ -68,6 +68,8 @@ const SETTLE_RETRY: Duration = Duration::from_secs(1);
 const SETTLE_PATIENCE: Duration = Duration::from_secs(30);
 /// …and at most this many at once (each is read again with every batch).
 const MAX_UNSETTLED: usize = 1024;
+/// At most this many folders are read at a time to place such changes.
+const MAX_BETWEEN: usize = 1024;
 /// A chain of parents longer than any real path: a loop.
 const MAX_DEPTH: usize = 4096;
 
@@ -417,6 +419,10 @@ pub struct Load {
     pub severe: bool,
     /// Folders are being read.
     pub walks: bool,
+    /// Changes wait for the move of a folder that is not reported yet
+    /// ([`Live::settling`]): a compaction waits too. That ends by itself
+    /// within [`SETTLE_PATIENCE`], so it is never a reason to rescan.
+    pub settling: bool,
     /// The index is being saved to disk (the saver holds the old index).
     pub saving: bool,
     /// A large folder move left entries hidden until a compaction
@@ -434,6 +440,7 @@ impl Load {
             severe: delta > hard_delta.saturating_mul(2),
             walks,
             saving,
+            settling: false,
             prompt: false,
         }
     }
@@ -583,6 +590,9 @@ impl Maintenance {
         {
             return None;
         }
+        if load.settling {
+            return None;
+        }
         let overdue = self.overdue(now, load);
         if load.walks {
             if self.urgent_overdue(now, load) && !self.rescan.blocked {
@@ -643,6 +653,9 @@ impl Maintenance {
                     self.compact_earliest
                 };
                 match (load.walks, load.saving) {
+                    // The maintainer wakes for these by themselves
+                    // ([`Live::next_settle`]).
+                    _ if load.settling => None,
                     (true, _) => patience,
                     (false, true) => {
                         let looks = earliest.max(now + SAVE_POLL);
@@ -994,11 +1007,29 @@ struct Walk {
     covered: Vec<(u64, u16)>,
 }
 
-/// A change that cannot be placed yet (see [`SETTLE_RETRY`]).
-#[derive(Clone, Copy)]
-struct Unsettled {
-    created: bool,
-    since: Instant,
+/// Changes of a batch not applied yet, by volume and record, and whether
+/// the journal reported the record as created.
+type Waiting = HashMap<(usize, u64), bool>;
+
+/// When a change of a batch is applied (see [`Live::turn`]).
+enum Turn {
+    /// It has a place: its parent has a folder entry.
+    Now,
+    /// Its parent has no folder entry yet, or is still below the change's own
+    /// old place, and another change of the batch may alter that.
+    Wait,
+    /// It has no place in the index (deleted, excluded, below a folder that
+    /// is not in the index), or a file has the record of what was a folder:
+    /// the old entry goes, with all below it.
+    Last,
+}
+
+/// What reading a folder again showed (see [`Live::moved_between`]).
+enum Read {
+    /// Applied, or waiting for its turn.
+    Usable,
+    /// It cannot be placed in this batch.
+    Unplaceable,
 }
 
 /// When a record was last reported while folders were being read, and when
@@ -1049,8 +1080,9 @@ pub struct Live {
     log: HashMap<(usize, u64), Touch>,
     log_seq: u64,
     /// Changes waiting for the move of a folder that is not reported yet,
-    /// by volume and record. They keep their old place meanwhile.
-    unsettled: HashMap<(usize, u64), Unsettled>,
+    /// by volume and record, and since when. They keep their old place
+    /// meanwhile.
+    unsettled: HashMap<(usize, u64), Instant>,
     /// When to try them again without a batch.
     settle_at: Option<Instant>,
     settle_patience: Duration,
@@ -1896,52 +1928,69 @@ impl Live {
 
     fn apply_changes(&mut self, changes: &[Change], source: &impl RecordSource) -> Applied {
         let mut applied = Applied::default();
-        // What could not be placed before is tried again with this batch.
-        let mut earlier = std::mem::take(&mut self.unsettled);
+        // What could not be placed before is tried again with this batch. It
+        // is no longer "created": what a new folder holds may have been
+        // reported meanwhile, so only a read of the folder finds all of it.
+        let earlier = std::mem::take(&mut self.unsettled);
         let mut batch: Vec<Change> = changes.to_vec();
-        for c in &mut batch {
-            if let Some(waited) = earlier.get(&(c.volume, c.record)) {
-                c.created |= waited.created;
-            }
-        }
-        let mut read: HashSet<(usize, u64)> = batch.iter().map(|c| (c.volume, c.record)).collect();
-        let mut again: Vec<Change> = earlier
-            .iter()
-            .filter(|(key, _)| !read.contains(key))
-            .map(|(&(volume, record), waited)| Change {
+        if !earlier.is_empty() {
+            let named: HashSet<(usize, u64)> =
+                changes.iter().map(|c| (c.volume, c.record)).collect();
+            let again = earlier.keys().filter(|key| !named.contains(key));
+            batch.extend(again.map(|&(volume, record)| Change {
                 volume,
                 record,
-                created: waited.created,
-            })
-            .collect();
-        again.sort_by_key(|c| (c.volume, c.record));
-        read.extend(again.iter().map(|c| (c.volume, c.record)));
-        batch.append(&mut again);
+                created: false,
+            }));
+            batch[changes.len()..].sort_by_key(|c| (c.volume, c.record));
+        }
         let mut pending: Vec<(Change, Option<RecordState>)> = batch
             .iter()
             .map(|c| (*c, source.fetch(c.volume, c.record)))
             .collect();
-        // Parents first: a record whose parent is also new in this batch
-        // waits until the parent has an entry, and one whose new parent is
-        // still below its old place waits until a folder between the two has
-        // moved out (see `nested_parents`).
+        // Records read in this batch (made when first needed).
+        let mut read: Option<HashMap<(usize, u64), Read>> = None;
+        // Rounds, because the records come in no useful order: what has a
+        // place is placed, and what must wait for that comes in the next
+        // round (see `turn`). What has no place any more goes when nothing
+        // else can be placed: a folder may have left it in this batch, and
+        // must not be dropped with it.
         while !pending.is_empty() {
-            let waiting: HashSet<(usize, u64)> =
-                pending.iter().map(|(c, _)| (c.volume, c.record)).collect();
-            let before = pending.len();
-            let mut deferred = Vec::new();
+            let waiting: Waiting = pending
+                .iter()
+                .map(|(c, _)| ((c.volume, c.record), c.created))
+                .collect();
+            let mut placed = false;
+            let (mut deferred, mut gone) = (Vec::new(), Vec::new());
             for (change, state) in std::mem::take(&mut pending) {
-                if self.must_wait(change, state.as_ref(), &waiting) {
-                    deferred.push((change, state));
-                } else if let Err(reason) = self.apply_one(change, state, &mut applied) {
-                    applied.ask(Reason::disk(reason));
+                match self.turn(change, state.as_ref(), &waiting) {
+                    Turn::Wait => deferred.push((change, state)),
+                    Turn::Last => gone.push((change, state)),
+                    Turn::Now => {
+                        placed = true;
+                        if let Err(reason) = self.apply_one(change, state, &mut applied) {
+                            applied.ask(Reason::disk(reason));
+                        }
+                    }
                 }
             }
             pending = deferred;
-            if pending.len() == before {
+            if placed {
+                pending.extend(gone);
+            } else if !gone.is_empty() {
+                for (change, state) in gone {
+                    if let Err(reason) = self.apply_one(change, state, &mut applied) {
+                        applied.ask(Reason::disk(reason));
+                    }
+                }
+            } else {
                 // Nothing in the batch helps: read the folders in between.
                 // Each record is read once, so this ends.
-                let moved = self.moved_between(&pending, &mut read, source);
+                let read = read.get_or_insert_with(|| {
+                    let named = batch.iter().map(|c| (c.volume, c.record));
+                    named.map(|key| (key, Read::Usable)).collect()
+                });
+                let moved = self.moved_between(&pending, read, source);
                 if moved.is_empty() {
                     break;
                 }
@@ -1952,13 +2001,12 @@ impl Live {
         for (change, state) in pending {
             if !self.nested_parents(change, state.as_ref()).is_empty() {
                 let key = (change.volume, change.record);
-                let since = earlier.remove(&key).map_or(now, |waited| waited.since);
+                let since = earlier.get(&key).copied().unwrap_or(now);
                 let expired = now.duration_since(since) >= self.settle_patience;
                 if expired || self.unsettled.len() >= MAX_UNSETTLED {
                     applied.ask(Reason::disk(REASON_NESTING));
                 } else {
-                    let created = change.created;
-                    self.unsettled.insert(key, Unsettled { created, since });
+                    self.unsettled.insert(key, since);
                 }
             } else if let Err(reason) = self.apply_one(change, state, &mut applied) {
                 applied.ask(Reason::disk(reason));
@@ -1969,26 +2017,40 @@ impl Live {
         applied
     }
 
-    /// Whether a change must wait for another one still in `waiting`: its
-    /// parent has no folder entry yet, or is still below the change's own
-    /// old place.
-    fn must_wait(
-        &self,
-        change: Change,
-        state: Option<&RecordState>,
-        waiting: &HashSet<(usize, u64)>,
-    ) -> bool {
-        let volume = change.volume;
-        let parent_missing = |parent: u64| {
-            parent != change.record
-                && waiting.contains(&(volume, parent))
-                && !self
-                    .locations(volume, parent)
-                    .iter()
-                    .any(|&l| self.flags_of(l) & flags::DIR != 0)
+    /// Whether a record has a folder entry.
+    fn has_folder(&self, volume: usize, record: u64) -> bool {
+        let entries = self.locations(volume, record);
+        entries.iter().any(|&l| self.flags_of(l) & flags::DIR != 0)
+    }
+
+    /// When a change of a batch is applied, given the ones still `waiting`.
+    fn turn(&self, change: Change, state: Option<&RecordState>, waiting: &Waiting) -> Turn {
+        let Change { volume, record, .. } = change;
+        let v = &self.volumes[volume];
+        if v.roots.contains(&record) {
+            return Turn::Now; // stays where it is
+        }
+        let Some(state) = state.filter(|_| !v.excluded.contains(&record)) else {
+            return Turn::Last;
         };
-        state.is_some_and(|s| s.names.iter().any(|&(parent, _)| parent_missing(parent)))
-            || !self.nested_parents(change, state).is_empty()
+        let mut has_parent = false;
+        for &(parent, _) in state.names.iter().filter(|(parent, _)| *parent != record) {
+            let folder = self.has_folder(volume, parent);
+            match waiting.get(&(volume, parent)) {
+                // Not a folder here yet, or a new one: an entry it has is
+                // then of another folder that had its record.
+                Some(&created) if created || !folder => return Turn::Wait,
+                _ => has_parent |= folder,
+            }
+        }
+        if !self.nested_parents(change, Some(state)).is_empty() {
+            return Turn::Wait;
+        }
+        if has_parent && (state.info.is_descended_dir() || !self.has_folder(volume, record)) {
+            Turn::Now
+        } else {
+            Turn::Last
+        }
     }
 
     /// The entries of the record's new parents that this index still has at
@@ -2011,25 +2073,30 @@ impl Live {
         if own.is_empty() {
             return Vec::new();
         }
+        // The parent it has already is not below it: no way up to the root
+        // for a folder that only has new dates.
+        let known: Vec<Loc> = own.iter().filter_map(|&l| self.parent_of(l)).collect();
         state
             .names
             .iter()
             .filter(|(parent, _)| *parent != record)
             .flat_map(|(parent, _)| self.locations(volume, *parent))
-            .filter(|&parent| self.at_or_below(parent, &own))
+            .filter(|parent| !known.contains(parent) && self.at_or_below(*parent, &own))
             .collect()
     }
 
     /// The current state of the folders that keep `pending` changes nested:
     /// every folder from the new parent up to the change's old place that
-    /// was not read in this batch (`read`) yet. The file system holds no
-    /// loop, so one of them has moved or is gone and its journal record is
-    /// on its way. One whose own new parent is not known here yet is left
-    /// out: placing it now would drop it and all it holds from the index.
+    /// was not read in this batch yet. The file system holds no loop, so one
+    /// of them has moved or is gone and its journal record is on its way.
+    ///
+    /// The way up ends at a folder that cannot be placed (its own new parent
+    /// is not known here yet, or it could not be read): applying it would
+    /// drop it with all it holds, and so would removing a folder above it.
     fn moved_between(
         &self,
         pending: &[(Change, Option<RecordState>)],
-        read: &mut HashSet<(usize, u64)>,
+        read: &mut HashMap<(usize, u64), Read>,
         source: &impl RecordSource,
     ) -> Vec<(Change, Option<RecordState>)> {
         let waiting: HashSet<(usize, u64)> =
@@ -2047,27 +2114,31 @@ impl Live {
                     let Some((volume, record)) = self.record_of(folder) else {
                         continue;
                     };
-                    if !read.insert((volume, record)) {
-                        continue;
+                    match read.get(&(volume, record)) {
+                        Some(Read::Usable) => continue,
+                        Some(Read::Unplaceable) => break,
+                        None if moved.len() >= MAX_BETWEEN => return moved,
+                        None => {}
                     }
                     let state = source.fetch(volume, record);
                     let usable = match &state {
                         // Deleted, unless the read only failed.
                         None => source.certainly_free(volume, record),
                         Some(s) => s.names.iter().any(|&(parent, _)| {
-                            waiting.contains(&(volume, parent))
-                                || !self.locations(volume, parent).is_empty()
+                            waiting.contains(&(volume, parent)) || self.has_folder(volume, parent)
                         }),
                     };
-                    if usable {
-                        let created = false;
-                        let change = Change {
-                            volume,
-                            record,
-                            created,
-                        };
-                        moved.push((change, state));
+                    if !usable {
+                        read.insert((volume, record), Read::Unplaceable);
+                        break;
                     }
+                    read.insert((volume, record), Read::Usable);
+                    let change = Change {
+                        volume,
+                        record,
+                        created: false,
+                    };
+                    moved.push((change, state));
                 }
             }
         }
@@ -2488,11 +2559,9 @@ impl Live {
             };
             if !self.nested_parents(change, Some(&state)).is_empty() {
                 // Tried again with the changes below.
-                let since = Instant::now();
-                self.unsettled.entry((volume, record)).or_insert(Unsettled {
-                    created: true,
-                    since,
-                });
+                self.unsettled
+                    .entry((volume, record))
+                    .or_insert_with(Instant::now);
             } else if let Err(reason) = self.apply_one(change, Some(state), &mut applied) {
                 applied.ask(Reason::disk(reason));
             }
@@ -4854,6 +4923,8 @@ mod tests {
         /// As NTFS does it: a new file gets the lowest free record, and
         /// deleting a folder reports everything in it, the deepest first.
         ntfs: bool,
+        /// Files get second names.
+        links: bool,
     }
 
     impl World {
@@ -4865,6 +4936,7 @@ mod tests {
                 tick: 133_000_000_000_000_000,
                 folder_op: false,
                 ntfs: false,
+                links: true,
             };
             w.fs.set(5, DIR_INFO, &[(5, ".")]);
             for _ in 0..40 {
@@ -4977,6 +5049,42 @@ mod tests {
             vec![change(inner, false), change(outer, false)]
         }
 
+        /// A folder leaves the indexed tree (for a folder no index has), or
+        /// one that left comes back.
+        fn leave_or_return(&mut self) -> Vec<Change> {
+            const OUTSIDE: u64 = 99;
+            let folders = self.records(Some(true));
+            if folders.is_empty() {
+                return vec![];
+            }
+            let folder = folders[self.random(folders.len())];
+            let mut parent = OUTSIDE;
+            if self.fs.0[&folder].names[0].0 == OUTSIDE {
+                parent = self.dir();
+                if self.subtree(folder).contains(&parent) {
+                    return vec![];
+                }
+            }
+            let name = self.name().into_bytes();
+            self.fs.0.get_mut(&folder).unwrap().names = vec![(parent, name)];
+            vec![change(folder, false)]
+        }
+
+        /// What up to `steps` busy moments add to the journal.
+        fn busy(&mut self, steps: usize) -> Vec<Change> {
+            let mut journal = Vec::new();
+            for _ in 0..1 + self.random(steps) {
+                self.folder_op = false;
+                journal.extend(self.step());
+                match self.random(8) {
+                    0 | 1 => journal.extend(self.swap()),
+                    2 => journal.extend(self.leave_or_return()),
+                    _ => {}
+                }
+            }
+            journal
+        }
+
         /// One random step: the records that changed.
         fn step(&mut self) -> Vec<Change> {
             let files = self.records(Some(false));
@@ -4997,9 +5105,11 @@ mod tests {
                 5 | 6 => match pick(self, &files) {
                     // Renamed or moved: its first name changes.
                     Some(r) => {
-                        let (parent, name) = (self.dir(), self.name());
+                        let name = (self.dir(), self.name().into_bytes());
                         let state = self.fs.0.get_mut(&r).unwrap();
-                        state.names[0] = (parent, name.into_bytes());
+                        if !state.names.contains(&name) {
+                            state.names[0] = name;
+                        }
                         vec![change(r, false)]
                     }
                     None => vec![],
@@ -5075,12 +5185,15 @@ mod tests {
                     }
                     None => vec![],
                 },
+                11 if !self.links => vec![],
                 11 => match pick(self, &files) {
                     // A hard link: a second name for a file.
                     Some(r) => {
-                        let (parent, name) = (self.dir(), self.name());
+                        let name = (self.dir(), self.name().into_bytes());
                         let state = self.fs.0.get_mut(&r).unwrap();
-                        state.names.push((parent, name.into_bytes()));
+                        if !state.names.contains(&name) {
+                            state.names.push(name);
+                        }
                         vec![change(r, false)]
                     }
                     None => vec![],
@@ -6388,72 +6501,313 @@ mod tests {
         }
     }
 
+    /// Journal records as the maintainer gets them: one change per record.
+    fn batch_of(journal: &[Change]) -> Vec<Change> {
+        let mut merged: HashMap<(usize, u64), bool> = HashMap::new();
+        for c in journal {
+            *merged.entry((c.volume, c.record)).or_default() |= c.created;
+        }
+        let mut batch: Vec<Change> = merged
+            .into_iter()
+            .map(|((_, record), created)| change(record, created))
+            .collect();
+        batch.sort_by_key(|c| (c.volume, c.record));
+        batch
+    }
+
+    /// `live` shows what a scan of the disk as it is now would.
+    fn assert_like_a_scan(live: &Live, w: &World, at: &str) {
+        let (fresh, _) = scan(&w.fs, &[]);
+        let none = LiveView {
+            allowed: Arc::new(vec![u64::MAX; fresh.len().div_ceil(64)]),
+            delta: Arc::new(IndexBuilder::new().freeze()),
+            delta_allowed: Arc::new(Vec::new()),
+            overrides: Arc::new(HashMap::new()),
+            shadow_base: Arc::new(HashMap::new()),
+            entries: fresh.len(),
+        };
+        let mut missing = listing(&fresh, &none);
+        let mut extra = listing(live.base(), &live.view());
+        extra.retain(|e| {
+            let found = missing.iter().position(|m| m == e);
+            found.map(|i| missing.remove(i)).is_none()
+        });
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{at}: missing {missing:#?}, not on the disk {extra:#?}"
+        );
+    }
+
+    /// How a run of [`busy_disk`] goes.
+    #[derive(Clone, Copy)]
+    struct Busy {
+        rounds: usize,
+        steps: usize,
+        /// Folder reads end rounds after they began, compactions run, and
+        /// moves of more than two entries are "large".
+        slow: bool,
+    }
+    const QUICK: Busy = Busy {
+        rounds: 6,
+        steps: 12,
+        slow: false,
+    };
+    const SLOW: Busy = Busy {
+        rounds: 12,
+        steps: 8,
+        slow: true,
+    };
+
     /// A busy disk: records are reused at once, and each batch holds only a
     /// part of the changes the disk already shows (a build, a checkout, a
-    /// service that catches up after a merge). It never needs a scan, and
-    /// ends as a scan would once everything is reported.
-    #[test]
-    fn a_journal_behind_a_disk_that_reuses_records_never_needs_a_scan() {
+    /// service that catches up after a merge). The live layer never needs a
+    /// scan, and ends as one would once everything is reported. Returns how
+    /// many changes had a new place below their old one.
+    fn busy_disk(seed: u64, how: Busy) -> usize {
+        let mut w = World::new(seed);
+        w.ntfs = true;
+        // A second name in a folder that is being read can get lost (FR-57).
+        w.links = !how.slow;
+        let (base, map) = scan(&w.fs, &[]);
+        let mut live = Live::new(base, &[map]);
+        if how.slow {
+            live.move_budget = 2;
+        }
+        let mut journal: Vec<Change> = Vec::new();
+        let mut reads: Vec<(WalkJob, Vec<SubtreeEntry>)> = Vec::new();
         let mut nested = 0;
-        for seed in 1..=200u64 {
-            let mut w = World::new(seed);
-            w.ntfs = true;
-            let (base, map) = scan(&w.fs, &[]);
-            let mut live = Live::new(base.clone(), &[map]);
-            let mut journal: Vec<Change> = Vec::new();
-            for round in 0..=30 {
-                for _ in 0..1 + w.random(6) {
-                    w.folder_op = false;
-                    journal.extend(w.step());
-                    if w.random(4) == 0 {
-                        journal.extend(w.swap());
-                    }
-                }
-                let reported = if round == 30 {
-                    journal.len()
+        for round in 0..=how.rounds {
+            let at = format!("seed {seed}, round {round}");
+            let last = round == how.rounds;
+            journal.extend(w.busy(how.steps));
+            let mut r = Applied::default();
+            for (job, listing) in std::mem::take(&mut reads) {
+                if !last && w.random(2) == 0 {
+                    reads.push((job, listing));
                 } else {
-                    w.random(journal.len() + 1)
-                };
-                let mut batch: HashMap<(usize, u64), bool> = HashMap::new();
-                for c in journal.drain(..reported) {
-                    *batch.entry((c.volume, c.record)).or_default() |= c.created;
-                }
-                let mut batch: Vec<Change> = batch
-                    .into_iter()
-                    .map(|((_, record), created)| change(record, created))
-                    .collect();
-                batch.sort_by_key(|c| (c.volume, c.record));
-                nested += batch
-                    .iter()
-                    .filter(|c| {
-                        let state = w.fs.fetch(0, c.record);
-                        !live.nested_parents(**c, state.as_ref()).is_empty()
-                    })
-                    .count();
-                let mut r = live.apply(&batch, &Ahead(&w.fs));
-                while let Some(job) = r.walks.pop() {
-                    let listing = walk_fake(&w.fs, &job);
                     r.absorb(live.finish_walk(job.id, Ok(listing.into()), &Ahead(&w.fs)));
                 }
-                assert!(r.rescan.is_none(), "seed {seed}, round {round}: {r:?}");
             }
-            assert!(!live.settling(), "seed {seed}: everything is reported");
-            let (fresh, _) = scan(&w.fs, &[]);
-            let none = LiveView {
-                allowed: Arc::new(vec![u64::MAX; fresh.len().div_ceil(64)]),
-                delta: Arc::new(IndexBuilder::new().freeze()),
-                delta_allowed: Arc::new(Vec::new()),
-                overrides: Arc::new(HashMap::new()),
-                shadow_base: Arc::new(HashMap::new()),
-                entries: fresh.len(),
+            let reported = if last {
+                journal.len()
+            } else {
+                w.random(journal.len() + 1)
             };
-            assert_eq!(
-                listing(&base, &live.view()),
-                listing(&fresh, &none),
-                "seed {seed}"
-            );
+            let batch = batch_of(&journal[..reported]);
+            journal.drain(..reported);
+            nested += batch
+                .iter()
+                .filter(|c| {
+                    let state = w.fs.fetch(0, c.record);
+                    !live.nested_parents(**c, state.as_ref()).is_empty()
+                })
+                .count();
+            r.absorb(live.apply(&batch, &Ahead(&w.fs)));
+            while let Some(job) = r.walks.pop() {
+                let listing = walk_fake(&w.fs, &job);
+                if how.slow && !last {
+                    reads.push((job, listing));
+                } else {
+                    r.absorb(live.finish_walk(job.id, Ok(listing.into()), &Ahead(&w.fs)));
+                }
+            }
+            if let Some(why) = &r.rescan {
+                assert_eq!(why.kind(), ReasonKind::Compact, "{at}: {why}");
+            }
+            if (how.slow && w.random(4) == 0 || last)
+                && let Some(new) = live.compact()
+            {
+                live = new;
+                live.move_budget = if how.slow { 2 } else { MAX_MOVE };
+            }
         }
-        assert!(nested > 100, "the case this is about: {nested}");
+        assert!(!live.settling(), "seed {seed}: everything is reported");
+        assert_like_a_scan(&live, &w, &format!("seed {seed}"));
+        nested
+    }
+
+    #[test]
+    fn a_journal_behind_a_disk_that_reuses_records_never_needs_a_scan() {
+        let nested: usize = (1..=600).map(|seed| busy_disk(seed, QUICK)).sum();
+        assert!(nested > 300, "the case this is about: {nested}");
+    }
+
+    #[test]
+    fn nor_with_slow_folder_reads_large_moves_and_compactions() {
+        let nested: usize = (1..=300).map(|seed| busy_disk(seed, SLOW)).sum();
+        assert!(nested > 300, "the case this is about: {nested}");
+    }
+
+    /// Run by hand after a change to how a batch is applied: `cargo test
+    /// --release -p ferrowd --lib many_busy_disks -- --ignored` (some of
+    /// these losses showed up once in thousands of runs).
+    #[test]
+    #[ignore = "takes a while, run by hand"]
+    fn many_busy_disks() {
+        std::thread::scope(|s| {
+            for part in 0..4u64 {
+                s.spawn(move || {
+                    for seed in (1 + part..=20_000).step_by(4) {
+                        busy_disk(seed, if seed % 3 == 0 { SLOW } else { QUICK });
+                    }
+                });
+            }
+        });
+    }
+
+    /// Finish every folder read `r` asks for with the disk as it is now.
+    fn read_folders(live: &mut Live, mut r: Applied, f: &Fake) {
+        while let Some(job) = r.walks.pop() {
+            let listing = walk_fake(f, &job);
+            r.absorb(live.finish_walk(job.id, Ok(listing.into()), &Ahead(f)));
+        }
+        assert_no_scan(&r);
+    }
+
+    /// A new folder waits for its place, its file is reported meanwhile, and
+    /// then the folder that held its old place goes.
+    #[test]
+    fn a_new_folder_that_had_to_wait_is_read_for_what_was_reported_meanwhile() {
+        let mut f = Fake::default();
+        f.set(5, DIR_INFO, &[(5, ".")]);
+        f.set(20, DIR_INFO, &[(5, "F")]);
+        f.set(23, DIR_INFO, &[(20, "X")]);
+        f.set(25, DIR_INFO, &[(23, "P")]);
+        let (base, map) = scan(&f, &[]);
+        let mut live = Live::new(base.clone(), &[map]);
+        // rmdir F\X\P, rmdir F\X, mkdir X2 (23), touch X2\c.txt (50),
+        // mkdir X2\P2 (25). Reported so far: the first.
+        f.set(23, DIR_INFO, &[(5, "X2")]);
+        f.set(50, file_info(7), &[(23, "c.txt")]);
+        f.set(25, DIR_INFO, &[(23, "P2")]);
+        live.apply(&[change(25, false)], &Ahead(&f));
+        // rmdir X2\P2, mkdir New (40), mkdir New\P3 (25), mv X2 New\P3.
+        // Reported: up to X2\c.txt.
+        f.set(40, DIR_INFO, &[(5, "New")]);
+        f.set(25, DIR_INFO, &[(40, "P3")]);
+        f.set(23, DIR_INFO, &[(25, "X2")]);
+        live.apply(&[change(23, true), change(50, true)], &Ahead(&f));
+        // rmdir F. Reported: everything.
+        f.0.remove(&20);
+        let rest = [
+            change(20, false),
+            change(23, false),
+            change(25, true),
+            change(40, true),
+        ];
+        let r = live.apply(&rest, &Ahead(&f));
+        read_folders(&mut live, r, &f);
+        assert_eq!(shown(&live, &base), oracle(&f));
+    }
+
+    /// [`waiting_move`], but the folder nobody has reported yet has the
+    /// record of a deleted file, as NTFS assigns it.
+    #[test]
+    fn a_file_entry_is_no_parent_for_a_folder_read_ahead() {
+        let (mut live, base, mut f) = large_move_fixture();
+        live.move_budget = MAX_MOVE;
+        let before = shown(&live, &base);
+        f.set(22, DIR_INFO, &[(5, "New")]); // was b.txt
+        f.set(23, DIR_INFO, &[(22, "Sub")]);
+        f.set(20, DIR_INFO, &[(23, "Docs")]);
+        assert_no_scan(&live.apply(&[change(20, false)], &Ahead(&f)));
+        assert_eq!(shown(&live, &base), before, "in its old place until then");
+        let r = live.apply(&[change(22, true)], &Ahead(&f));
+        assert_eq!((r.walks.len(), live.settling()), (0, false), "{r:?}");
+        assert_eq!(shown(&live, &base), oracle(&f));
+    }
+
+    /// `mkdir New; mv Docs\F\G New\G; rmdir Docs\F; mv Docs New\G\Docs`,
+    /// with only the last reported: G cannot be placed yet, so F, which is
+    /// gone, must not take it along.
+    #[test]
+    fn a_deleted_folder_does_not_take_one_along_that_has_no_place_yet() {
+        let mut f = Fake::default();
+        f.set(5, DIR_INFO, &[(5, ".")]);
+        f.set(20, DIR_INFO, &[(5, "Docs")]);
+        f.set(21, file_info(1), &[(20, "a.txt")]);
+        f.set(24, DIR_INFO, &[(20, "F")]);
+        f.set(23, DIR_INFO, &[(24, "G")]);
+        f.set(26, file_info(1), &[(23, "g.txt")]);
+        let (base, map) = scan(&f, &[]);
+        let mut live = Live::new(base.clone(), &[map]);
+        let before = shown(&live, &base);
+        f.set(40, DIR_INFO, &[(5, "New")]);
+        f.set(23, DIR_INFO, &[(40, "G")]);
+        f.0.remove(&24);
+        f.set(20, DIR_INFO, &[(23, "Docs")]);
+        assert_no_scan(&live.apply(&[change(20, false)], &Ahead(&f)));
+        assert_eq!(shown(&live, &base), before, "in its old place until then");
+        let r = live.apply(&[change(40, true)], &Ahead(&f));
+        assert_eq!((r.walks.len(), live.settling()), (0, false), "{r:?}");
+        assert_eq!(shown(&live, &base), oracle(&f));
+    }
+
+    /// `rmdir F\X; mkdir X2; rm a.txt; touch X2\c.txt; rmdir F` in one
+    /// batch, X2 with X's record and c.txt with a.txt's.
+    #[test]
+    fn a_file_waits_for_the_new_folder_that_has_an_old_ones_record() {
+        let mut f = Fake::default();
+        f.set(5, DIR_INFO, &[(5, ".")]);
+        f.set(28, DIR_INFO, &[(5, "F")]);
+        f.set(31, DIR_INFO, &[(28, "X")]);
+        f.set(21, file_info(1), &[(5, "a.txt")]);
+        let (base, map) = scan(&f, &[]);
+        let mut live = Live::new(base.clone(), &[map]);
+        f.set(31, DIR_INFO, &[(5, "X2")]);
+        f.set(21, file_info(2), &[(31, "c.txt")]);
+        f.0.remove(&28);
+        let batch = [change(21, true), change(28, false), change(31, true)];
+        let r = live.apply(&batch, &Ahead(&f));
+        assert_eq!((r.walks.len(), r.rescan.is_none()), (0, true), "{r:?}");
+        assert_eq!(shown(&live, &base), oracle(&f));
+    }
+
+    /// `mv F\D D; rmdir F` in one batch, F first by record: D keeps what it
+    /// holds and is not read again.
+    #[test]
+    fn a_folder_that_left_a_deleted_one_is_moved_not_read_again() {
+        let mut f = Fake::default();
+        f.set(5, DIR_INFO, &[(5, ".")]);
+        f.set(20, DIR_INFO, &[(5, "F")]);
+        f.set(21, DIR_INFO, &[(20, "D")]);
+        f.set(22, file_info(1), &[(21, "d.txt")]);
+        let (base, map) = scan(&f, &[]);
+        // F is deleted, or a new file has its record.
+        for reused in [false, true] {
+            let mut live = Live::new(base.clone(), std::slice::from_ref(&map));
+            let mut f = Fake(f.0.clone());
+            f.set(21, DIR_INFO, &[(5, "D")]);
+            f.0.remove(&20);
+            if reused {
+                f.set(20, file_info(3), &[(5, "new.txt")]);
+            }
+            let r = live.apply(&[change(20, reused), change(21, false)], &Ahead(&f));
+            assert_eq!((r.walks.len(), r.rescan.is_none()), (0, true), "{r:?}");
+            assert_eq!(shown(&live, &base), oracle(&f));
+        }
+    }
+
+    #[test]
+    fn a_waiting_change_delays_a_merge_and_never_makes_it_a_scan() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut m = Maintenance::after_scan(t0, s(1));
+        m.request(Reason::compact("60 live changes"));
+        // Far past the hard limit, and for longer than its patience.
+        let severe = Load::of(1000, 10, false, false);
+        assert!(severe.severe);
+        let settling = Load {
+            settling: true,
+            ..severe
+        };
+        assert_eq!(m.due(t0 + s(61), settling), None);
+        assert_eq!(m.due(t0 + s(3600), settling), None);
+        assert_eq!(m.wake_at(t0 + s(3600), settling), None, "wakes by itself");
+        assert_eq!(
+            m.due(t0 + s(3601), severe),
+            Some(Due::Compact("60 live changes".into()))
+        );
     }
 
     /// [`drive`] for a live layer that adopts: compactions may be asked

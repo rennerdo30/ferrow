@@ -84,10 +84,15 @@ Windows MFT/USN journal).
     move, the service reads the folders between the two again (one file
     record each) and applies what it finds. When that does not help either
     (a folder nobody has reported yet), the change keeps its old place and
-    is tried again with every batch and every second. Only after 30 s are
-    the volumes rescanned (`folders swapped nesting`). Until 0.1.0-beta.25
-    the rescan came at once, and deleting a folder tree and creating files
-    was enough to cause it.
+    is tried again with every batch and every second. Compactions and saves
+    wait meanwhile, so the saved journal position never claims a change that
+    is not applied. Only after 30 s are the volumes rescanned (`folders
+    swapped nesting`). Until 0.1.0-beta.25 the rescan came at once, and
+    deleting a folder tree and creating files was enough to cause it.
+
+    Within a batch, a file waits for the new folder it is in, and what is
+    gone goes last: a folder that moved out of a deleted one is moved with
+    all it holds, not dropped with it.
 
     These still read the drives again: a journal reset or overrun, a
     moved-in folder that could not be read, a request by an administrator,

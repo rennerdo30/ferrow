@@ -1493,10 +1493,11 @@ fn run_session(
             }
             let load = Load {
                 prompt: live.adoptions_pending(),
+                settling: live.settling(),
                 ..Load::of(
                     live.delta_len(),
                     hard_delta,
-                    live.walks_outstanding() || live.settling(),
+                    live.walks_outstanding(),
                     STATE.is_saving(),
                 )
             };
