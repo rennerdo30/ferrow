@@ -34,7 +34,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-window-vibrancy = "0.8.1"
+window-vibrancy = "0.9.0"
 
 [target.'cfg(windows)'.dependencies]
 # COM for the Explorer context menu (already in the tree via ferrow-winsearch).
